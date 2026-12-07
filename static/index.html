@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="midnight">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>EDGE · Swing-Wick Screener</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/app.css" />
+  <script src="/static/vendor/lightweight-charts.js"></script>
+</head>
+<body>
+<div class="bg-glow"></div>
+<header class="topbar">
+  <div class="brand">
+    <div class="logo">◆</div>
+    <div>
+      <div class="brand-name">EDGE <span>// Swing-Wick Screener</span></div>
+      <div class="brand-sub" id="feedInfo">—</div>
+    </div>
+  </div>
+  <div class="status-pill" id="statusPill"><span class="dot"></span><span id="statusText">connecting…</span></div>
+  <div class="kpi-strip">
+    <div class="kpi-mini"><label>Net P&amp;L</label><b id="kToday">$0.00</b></div>
+    <div class="kpi-mini"><label>Profit / Loss</label><b id="kGross">—</b></div>
+    <div class="kpi-mini"><label>Win rate</label><b id="kWin">—</b></div>
+    <div class="kpi-mini"><label>Closed</label><b id="kTrades">0</b></div>
+    <div class="kpi-mini"><label>Open</label><b id="kOpen">0</b></div>
+  </div>
+  <div class="top-actions">
+    <div class="clock" id="clock">--:--:-- ET</div>
+    <button class="btn ghost" id="soundBtn" title="Voice + sound alerts">🔇 Sound off</button>
+    <select id="themeSel" class="select" title="Theme">
+      <option value="midnight">🌌 Midnight</option>
+      <option value="tv">📈 Terminal Dark</option>
+      <option value="neon">⚡ Neon Cyber</option>
+      <option value="emerald">💎 Emerald</option>
+      <option value="pink">🎀 Barbie Pastel Pink</option>
+      <option value="pastel-green">🌿 Pastel Green</option>
+      <option value="dracula">🧛 Dracula</option>
+      <option value="ocean">🌊 Deep Ocean</option>
+      <option value="light">☀️ Daylight</option>
+    </select>
+  </div>
+</header>
+
+<main class="layout">
+  <!-- Watchlist -->
+  <aside class="panel watch" data-panel="watch">
+    <div class="panel-h"><span class="drag-handle" draggable="true" data-panel-drag="watch" title="Drag to swap this section">⠿ Universe</span><span class="muted" id="wCount">0</span></div>
+    <form id="addForm" class="add-row">
+      <input id="addInput" placeholder="Add symbols: AAPL, NVDA…" autocomplete="off" />
+      <button class="btn primary" type="submit">＋</button>
+    </form>
+    <div class="watch-head"><span>Symbol</span><span>Last</span><span>Chg</span><span>Box</span></div>
+    <div id="watchList" class="watch-list"></div>
+    <div class="legend-box">
+      <div><i class="sw short"></i> Swing high → SHORT at open of the candle after it</div>
+      <div><i class="sw long"></i> Swing low → LONG at open of the candle after it</div>
+      <div><i class="sw" style="border-top:2px solid #ef4444"></i><i class="sw" style="border-top:2px solid #22d3ee;margin-left:2px"></i> Swing high / low lines (strength 10/10)</div>
+      <div><i class="sw faded"></i> Used / expired / broken</div>
+      <div><i class="sw" style="background:rgba(140,105,70,.45)"></i> Pre-market background</div>
+      <div><i class="sw" style="border-top:2px dotted #f59e0b"></i> PDH / PDL (yesterday's high/low)</div>
+      <div><i class="sw" style="border-top:2px dotted #a78bfa"></i> PMH / PML (today's pre-market)</div>
+      <div>Swings = TradingView <b>Swing</b> indicator pivots (10 bars left, 10 right, source High/Low). Entry at the open of the candle right after the swing candle. SL = entry ± $1 / $2 / $3 by price, target 1:1.5, then the next swing. Note: a 10/10 swing is only confirmed 10 candles later, so live these entries are back-filled (hindsight).</div>
+    </div>
+  </aside>
+
+  <!-- Chart -->
+  <section class="panel chart-panel" data-panel="chart">
+    <div class="chart-h">
+      <div class="sym-title"><span class="drag-handle" draggable="true" data-panel-drag="chart" title="Drag to swap this section">⠿</span><b id="chartSym">—</b><span class="tf-badge" id="tfBadge">5m</span>
+        <span class="ohlc" id="ohlc"></span><span class="ohlc" id="lvls"></span></div>
+      <div class="chart-tools">
+        <label class="chk" title="Update the forming 5-minute candle every second (off = candles appear only when each 5-minute bar closes)"><input type="checkbox" id="optLive" checked /> Live candle</label>
+        <label class="chk" title="TradingView Swing indicator lines: red = swing high, cyan = swing low, extended until price crosses"><input type="checkbox" id="optLines" checked /> Swing lines</label>
+        <label class="chk"><input type="checkbox" id="optInvalid" checked /> Invalid swings</label>
+        <label class="chk"><input type="checkbox" id="optEma" checked /> EMA 9/21</label>
+        <label class="chk"><input type="checkbox" id="optVol" checked /> Volume</label>
+        <label class="chk"><input type="checkbox" id="optZones" checked /> Trade zones</label>
+        <label class="chk"><input type="checkbox" id="optFaded" checked /> Old boxes</label>
+        <button class="btn ghost sm" id="fitBtn">Fit</button>
+      </div>
+    </div>
+    <div class="chart-wrap" id="chartWrap">
+      <canvas id="underlay"></canvas>
+      <div id="chart"></div>
+      <canvas id="overlay"></canvas>
+      <div class="pos-card hidden" id="posCard"></div>
+      <div class="sw-info" id="swInfo"></div>
+    </div>
+  </section>
+
+  <!-- Trade log -->
+  <aside class="panel log" data-panel="log">
+    <div class="panel-h"><span class="drag-handle" draggable="true" data-panel-drag="log" title="Drag to swap this section">⠿ Trade Log</span>
+      <select id="logFilter" class="select sm">
+        <option value="all">All</option><option value="trades">Entries/Exits</option><option value="BOX">Boxes</option><option value="MISS">Missed (no touch)</option>
+      </select>
+    </div>
+    <div id="logList" class="log-list"></div>
+  </aside>
+
+  <!-- Bottom tabs -->
+  <section class="panel bottom" data-panel="bottom">
+    <nav class="tabs">
+      <button class="panel-grip" type="button" draggable="true" data-panel-drag="bottom" title="Drag to swap this section" aria-label="Drag to move this section">⠿</button>
+      <button class="tab active" data-tab="trades">Paper Trades</button>
+      <button class="tab" data-tab="reports">Reports</button>
+      <button class="tab" data-tab="backtest">Backtest</button>
+      <button class="tab" data-tab="settings">Strategy Settings</button>
+      <div class="tab-spacer"></div>
+      <select id="modeSel" class="select sm" title="Which trade book to show">
+        <option value="live">Live book</option><option value="sim">Simulator book</option><option value="backtest">Backtest book</option><option value="yahoo">Yahoo real-data book</option>
+      </select>
+    </nav>
+
+    <div class="tab-body" id="tab-trades">
+      <table class="grid"><thead><tr>
+        <th>Entry time (ET)</th><th>Symbol</th><th>Side</th><th>Qty</th><th>Entry</th><th>SL</th><th>TP</th><th>Risk/sh</th>
+        <th>Exit</th><th>Reason</th><th>P&amp;L</th><th>R</th><th></th></tr></thead>
+        <tbody id="tradeRows"></tbody></table>
+    </div>
+
+    <div class="tab-body hidden" id="tab-reports">
+      <div class="rep-bar">
+        <div class="seg" id="periodSeg">
+          <button data-p="daily" class="active">Daily</button><button data-p="weekly">Weekly</button>
+          <button data-p="monthly">Monthly</button><button data-p="by_symbol">By symbol</button>
+        </div>
+        <div class="rep-actions">
+          <button class="btn primary sm" id="dlHtml">⬇ Full HTML report</button>
+          <button class="btn ghost sm" id="dlCsv">⬇ CSV</button>
+          <button class="btn danger sm" id="resetBook">Reset book</button>
+        </div>
+      </div>
+      <div class="kpi-grid" id="repKpis"></div>
+      <div class="rep-split">
+        <div class="eq-card"><div class="muted sm-t">Equity curve</div><div id="eqChart"></div></div>
+        <div class="rep-table"><table class="grid" id="repTable"></table></div>
+      </div>
+    </div>
+
+    <div class="tab-body hidden" id="tab-backtest">
+      <div class="form-row">
+        <label>From <input type="date" id="btStart" /></label>
+        <label>To <input type="date" id="btEnd" /></label>
+        <label>Symbols <input id="btSyms" placeholder="default: universe" /></label>
+        <label>Data <select id="btSrc" class="select"><option value="yahoo">Yahoo Finance (free, last ~7 days)</option><option value="auto">Databento (if key)</option><option value="sim">Simulated</option></select></label>
+        <button class="btn primary" id="btRun">▶ Run backtest</button>
+      </div>
+      <div class="bt-status" id="btStatus">Runs the exact same engine over historical 1-minute bars. Results go to the <b>Backtest book</b> (Reports tab).</div>
+    </div>
+
+    <div class="tab-body hidden" id="tab-settings">
+      <div class="settings-grid">
+        <div class="set-card">
+          <h4>Swing detection <small>(TradingView "Swing" indicator)</small></h4>
+          <label>Timeframe (min)<input type="number" id="s_timeframe_min" min="1" /></label>
+          <label>Swing strength — left bars<input type="number" id="s_swing_left" min="1" /></label>
+          <label>Swing strength — right bars<input type="number" id="s_swing_right" min="0" /></label>
+          <label>Entry<select id="s_entry_mode" class="select"><option value="swing_next">Open of the candle after the swing candle (as on the chart)</option><option value="market_next">Open of the very next candle after the swing is marked</option><option value="first_touch">First touch after the swing is confirmed</option><option value="next_candle">Only the next candle after confirmation</option></select></label>
+          <label>Entry window <small>(next-candle mode, candles)</small><input type="number" id="s_entry_window_bars" min="1" /></label>
+          <label>Stop loss from<select id="s_sl_from" class="select"><option value="entry">Entry price ± offset</option><option value="wick">Swing wick ± offset</option></select></label>
+          <label class="chk"><input type="checkbox" id="s_trade_premarket" /> Also trade pre-market (from 04:00)</label>
+          <label class="chk"><input type="checkbox" id="s_use_wick_filter" /> Use wick-size filter (tiers below)</label>
+          <label>Min wick $<input type="number" step="0.01" id="s_min_wick" /></label>
+          <label class="chk"><input type="checkbox" id="s_rth_only" /> Swings from regular hours only</label>
+          <label class="chk"><input type="checkbox" id="s_swing_reset_daily" /> Restart swing count each day</label>
+        </div>
+        <div class="set-card">
+          <h4>Risk &amp; trade</h4>
+          <label>Reward : Risk (RR)<input type="number" step="0.1" id="s_rr" /></label>
+          <label>Sizing<select id="s_sizing_mode" class="select"><option value="buying_power">Buying power</option><option value="risk">Fixed $ risk</option><option value="fixed">Fixed shares</option></select></label>
+          <label>Buying power / trade ($)<input type="number" id="s_buying_power_usd" min="0" step="100" /></label>
+          <div class="muted sm-t" id="sizingHint">Whole-share quantity = buying power ÷ entry price; trades are skipped if it cannot buy one share.</div>
+          <label>$ risk / trade<input type="number" id="s_risk_usd" /></label>
+          <label>Fixed shares<input type="number" id="s_fixed_qty" /></label>
+          <label class="chk"><input type="checkbox" id="s_one_trade_per_symbol" /> One open trade per symbol</label>
+        </div>
+        <div class="set-card">
+          <h4>Session (ET)</h4>
+          <label>Session start<input type="time" id="s_session_start" /></label>
+          <label>Session end<input type="time" id="s_session_end" /></label>
+          <label>No new entries after<input type="time" id="s_entry_cutoff" /></label>
+          <label>Flatten open trades at<input type="time" id="s_flatten_time" /></label>
+        </div>
+        <div class="set-card">
+          <h4>Key-level filter</h4>
+          <label class="chk"><input type="checkbox" id="s_require_level_touch" /> Box must touch a key level</label>
+          <div class="muted sm-t">A swing box is valid if it touches <b>any one</b> of: yesterday's high, yesterday's low, today's pre-market high or pre-market low. Simple touch — no overlap amount is measured.</div>
+          <label>Pre-market starts<input type="time" id="s_premarket_start" /></label>
+        </div>
+        <div class="set-card wide">
+          <h4>Wick filter tiers <small>(box drawn only if wick &lt; max)</small></h4>
+          <table class="tier" id="wickTiers"></table>
+          <button class="btn ghost sm" data-addtier="wick_tiers">+ tier</button>
+          <h4>Stop-loss offset tiers <small>(beyond box)</small></h4>
+          <table class="tier" id="slTiers"></table>
+          <button class="btn ghost sm" data-addtier="sl_tiers">+ tier</button>
+        </div>
+        <div class="set-card">
+          <h4>Data feed</h4>
+          <div class="muted" id="feedDesc"></div>
+          <div class="btn-col">
+            <button class="btn primary" id="feedLive">● Databento LIVE</button>
+            <button class="btn ghost" id="feedYahoo">◍ Yahoo 1-min (free)</button>
+            <button class="btn ghost" id="feedSim">◌ Simulator</button>
+          </div>
+          <button class="btn primary" id="saveCfg">💾 Save &amp; restart engine</button>
+          <div class="muted sm-t" id="saveMsg"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+<div id="toasts"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

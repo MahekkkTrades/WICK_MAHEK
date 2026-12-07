@@ -1,0 +1,24 @@
+HARSH 1-YEAR BACKTEST ON YOUR DATABENTO DATA  (your key stays on your PC)
+
+1. Unzip so this folder sits INSIDE your project folder:
+       D:\EquiStar\edge_screener_2withbacktest\matrix_backtest\
+   (nothing in your project is overwritten)
+
+2. Your key: the script reads it from the .env file you already have in
+       D:\EquiStar\edge_screener_2withbacktest\.env
+   which must contain the line   DATABENTO_API_KEY=db-xxxxxxxx
+   If that file does not exist, create it (Notepad -> save as ".env", type "All files").
+
+3. Double-click RUN_MATRIX_windows.bat
+   - It shows the Databento cost first and asks "Download now? [y/N]" - type y and Enter.
+     Months you already downloaded in ..\cache are reused (no new cost).
+   - Then it runs 40 versions: Original (10/10) and Variation (5/2) x RR 1:1, 1:1.5, 1:2, 1:3
+     x candles 3, 5, 15, 30, 60 min. SL tiers $0.50 / $1 / $2 from entry.
+     Train = first 8 months, Test (unseen) = last 4 months. Takes roughly 20-60 minutes.
+
+4. When it says DONE, send me the zip it names:
+       matrix_backtest\results_matrix_databento_<dates>.zip
+   (it only contains results - no key)
+
+Optional: custom dates
+   RUN_MATRIX_windows.bat --start 2025-12-01 --end 2026-12-05 --split 2026-08-01

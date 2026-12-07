@@ -1,0 +1,74 @@
+{
+  "universe": [
+    "INTC",
+    "MSFT",
+    "MU"
+  ],
+  "strategy": {
+    "timeframe_min": 5,
+    "swing_method": "pivot",
+    "swing_left": 10,
+    "swing_right": 10,
+    "entry_mode": "swing_next",
+    "swing_reset_daily": false,
+    "rr": 1.5,
+    "min_wick": 0.02,
+    "use_wick_filter": false,
+    "require_level_touch": false,
+    "level_tolerance": 0.0,
+    "use_pdh": true,
+    "use_pdl": true,
+    "use_pmh": true,
+    "use_pml": true,
+    "wick_tiers": [
+      {
+        "min_price": 0,
+        "max_price": 500,
+        "max_wick": 2.0
+      },
+      {
+        "min_price": 500,
+        "max_price": 700,
+        "max_wick": 3.0
+      }
+    ],
+    "sl_tiers": [
+      {
+        "min_price": 0,
+        "max_price": 100,
+        "offset": 1.0
+      },
+      {
+        "min_price": 100,
+        "max_price": 500,
+        "offset": 2.0
+      },
+      {
+        "min_price": 500,
+        "max_price": 700,
+        "offset": 3.0
+      }
+    ],
+    "rth_only": false,
+    "premarket_start": "04:00",
+    "session_start": "09:30",
+    "session_end": "16:00",
+    "entry_cutoff": "15:45",
+    "flatten_time": "15:55",
+    "one_trade_per_symbol": true,
+    "sizing_mode": "risk",
+    "risk_usd": 100,
+    "fixed_qty": 100,
+    "entry_window_bars": 1,
+    "sl_from": "entry",
+    "trade_premarket": true,
+    "wick_ratio": 0.5,
+    "close_frac": 0.5,
+    "atr_mult": 2.0,
+    "atr_len": 14
+  },
+  "ui": {
+    "theme": "midnight",
+    "voice": true
+  }
+}

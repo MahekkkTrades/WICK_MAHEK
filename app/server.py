@@ -1,0 +1,352 @@
+"""FastAPI server: REST + WebSocket bridge between the engine/feeds and the dashboard."""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import threading
+import time
+from contextlib import asynccontextmanager
+from datetime import datetime
+from pathlib import Path
+
+from dotenv import load_dotenv
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Body
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, Response
+from fastapi.staticfiles import StaticFiles
+
+from . import reports
+from .feeds import DatabentoFeed, SimFeed, YahooLiveFeed, run_backtest
+from .store import Store
+from .strategy import Engine, NY
+
+ROOT = Path(__file__).resolve().parent.parent
+load_dotenv(ROOT / ".env")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("server")
+
+CFG_PATH = ROOT / "config.json"
+REPORT_DIR = ROOT / "reports"
+
+
+def load_cfg() -> dict:
+    return json.loads(CFG_PATH.read_text())
+
+
+def save_cfg(cfg: dict):
+    CFG_PATH.write_text(json.dumps(cfg, indent=2))
+
+
+class Hub:
+    """Owns engine + feed, fans engine events out to websocket clients."""
+
+    def __init__(self):
+        self.cfg = load_cfg()
+        self.store = Store(ROOT / "data" / "trades.db")
+        self.key = os.getenv("DATABENTO_API_KEY", "").strip()
+        self.dataset = os.getenv("DATABENTO_DATASET", "XNAS.ITCH").strip()
+        self.schema = os.getenv("DATABENTO_SCHEMA", "ohlcv-1s").strip()
+        self.history_days = int(os.getenv("HISTORY_DAYS", "2") or 0)
+        mode = os.getenv("FEED_MODE", "auto").strip().lower()
+        if mode == "auto":
+            mode = "live" if self.key.startswith("db-") else "sim"
+        self.feed_mode = mode
+        self.clients: set[WebSocket] = set()
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.queue: asyncio.Queue | None = None
+        self.engine: Engine | None = None
+        self.feed = None
+        self.feed_status = {"feed": "-", "state": "idle", "msg": ""}
+        self.backtest_status = {"state": "idle", "msg": ""}
+        self.restart_lock = threading.Lock()
+        self.fallback = os.getenv("FALLBACK_TO_YAHOO", "1").strip() not in ("0", "false", "no")
+        self.fallback_reason = ""
+        self.last_report_day = None
+
+    # ------------------------------------------------------------ events
+    def emit(self, kind: str, payload: dict):
+        if payload.get("replay"):
+            return          # replayed history is pushed in bulk via 'resync'
+        if self.loop and self.queue:
+            self.loop.call_soon_threadsafe(self.queue.put_nowait, {"type": kind, "data": payload})
+
+    def on_status(self, st: dict):
+        if st.get("feed") == "databento" and self.feed_mode != "live":
+            return          # late message from a Databento feed we already replaced
+        if (st.get("feed") == "databento" and st.get("state") == "error" and self.fallback
+                and self.feed_mode == "live" and "licens" in st.get("msg", "").lower()):
+            # account has historical access but no LIVE license -> keep running on free Yahoo data
+            self.feed_mode = "yahoo"
+            self.fallback_reason = "Databento live license missing - using Yahoo"
+            log.warning("Databento: %s -> falling back to Yahoo 1-minute feed", st.get("msg"))
+            threading.Thread(target=self.start_feed, daemon=True).start()
+        self.feed_status = st
+        if self.loop and self.queue:
+            self.loop.call_soon_threadsafe(self.queue.put_nowait, {"type": "status", "data": st})
+            if st.get("resync"):
+                self.loop.call_soon_threadsafe(self.queue.put_nowait, {"type": "resync", "data": {}})
+
+    # -------------------------------------------------------------- feed
+    def start_feed(self):
+        with self.restart_lock:
+            if self.feed:
+                self.feed.stop()
+            trade_mode = "live" if self.feed_mode in ("live", "yahoo") else "sim"
+            self.engine = Engine(self.cfg, self.emit, store=self.store, mode=trade_mode)
+            syms = self.cfg["universe"]
+            if self.feed_mode == "live":
+                if not self.key:
+                    self.on_status({"feed": "databento", "state": "error",
+                                    "msg": "DATABENTO_API_KEY missing in .env"})
+                    return
+                self.feed = DatabentoFeed(self.engine, syms, self.on_status, self.key,
+                                          self.dataset, self.schema, self.history_days)
+            elif self.feed_mode == "yahoo":
+                self.feed = YahooLiveFeed(self.engine, syms, self.on_status, self.fallback_reason)
+            else:
+                self.store.clear("sim")   # each simulator run is a brand-new random market
+                self.feed = SimFeed(self.engine, syms, self.on_status,
+                                    speed=float(os.getenv("SIM_SPEED", "1")))
+            self.feed.start()
+
+    def history(self, sym: str) -> dict:
+        return (self.feed.history.get(sym) if self.feed else None) or {}
+
+    # ---------------------------------------------------------- reports
+    def auto_report(self):
+        """Write daily report file once per trading day after the close."""
+        d = datetime.now(NY)
+        if d.hour * 60 + d.minute < 16 * 60 + 5 or self.last_report_day == d.date():
+            return
+        self.last_report_day = d.date()
+        mode = self.engine.mode if self.engine else "live"
+        trades = self.store.trades(mode=mode)
+        if not trades:
+            return
+        REPORT_DIR.mkdir(exist_ok=True)
+        (REPORT_DIR / f"report_{mode}_{d:%Y-%m-%d}.html").write_text(
+            reports.html_report(trades, mode, self.cfg), encoding="utf-8")
+
+
+hub = Hub()
+
+
+async def pump():
+    while True:
+        msg = await hub.queue.get()
+        await broadcast(msg)
+
+
+async def broadcast(msg: dict):
+    if not hub.clients:
+        return
+    text = json.dumps(msg, default=str)
+    dead = []
+    for ws in list(hub.clients):
+        try:
+            await ws.send_text(text)
+        except Exception:
+            dead.append(ws)
+    for ws in dead:
+        hub.clients.discard(ws)
+
+
+async def ticker():
+    """Push forming candles + watchlist snapshot twice a second."""
+    n = 0
+    while True:
+        await asyncio.sleep(0.5)
+        n += 1
+        if not hub.engine or not hub.clients:
+            continue
+        eng = hub.engine
+        with eng.lock:
+            forming = {s: st.forming.as_dict() for s, st in eng.symbols.items() if st.forming}
+        await broadcast({"type": "tick", "data": {"forming": forming, "watch": eng.snapshot()}})
+        if n % 120 == 0:
+            try:
+                hub.auto_report()
+            except Exception:
+                log.exception("auto report failed")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    hub.loop = asyncio.get_running_loop()
+    hub.queue = asyncio.Queue()
+    tasks = [asyncio.create_task(pump()), asyncio.create_task(ticker())]
+    hub.start_feed()
+    yield
+    for t in tasks:
+        t.cancel()
+    if hub.feed:
+        hub.feed.stop()
+
+
+app = FastAPI(title="Edge Swing Screener", lifespan=lifespan)
+app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
+
+
+@app.get("/")
+def index():
+    return FileResponse(ROOT / "static" / "index.html")
+
+
+@app.websocket("/ws")
+async def ws_endpoint(ws: WebSocket):
+    await ws.accept()
+    hub.clients.add(ws)
+    await ws.send_text(json.dumps({"type": "status", "data": hub.feed_status}))
+    try:
+        while True:
+            await ws.receive_text()
+    except WebSocketDisconnect:
+        pass
+    finally:
+        hub.clients.discard(ws)
+
+
+@app.get("/api/state")
+def state():
+    return {
+        "universe": hub.cfg["universe"],
+        "config": hub.cfg,
+        "feed_mode": hub.feed_mode,
+        "has_key": bool(hub.key),
+        "dataset": hub.dataset,
+        "schema": hub.schema,
+        "status": hub.feed_status,
+        "trade_mode": hub.engine.mode if hub.engine else None,
+        "watch": hub.engine.snapshot() if hub.engine else [],
+        "backtest": hub.backtest_status,
+    }
+
+
+@app.get("/api/chart/{sym}")
+def chart(sym: str):
+    sym = sym.upper()
+    hist = hub.history(sym)
+    data = hub.engine.chart(sym, hist.get("bars")) if hub.engine else {"bars": []}
+    data["history_swings"] = hist.get("swings", [])
+    data["history_boxes"] = hist.get("boxes", [])
+    return data
+
+
+@app.post("/api/universe")
+def set_universe(payload: dict = Body(...)):
+    syms = [s.strip().upper() for s in payload.get("symbols", []) if s.strip()]
+    syms = list(dict.fromkeys(syms))
+    hub.cfg["universe"] = syms
+    save_cfg(hub.cfg)
+    if isinstance(hub.feed, SimFeed):
+        hub.feed.set_symbols(syms)
+    else:
+        threading.Thread(target=hub.start_feed, daemon=True).start()  # resubscribe + replay today
+    return {"universe": syms}
+
+
+@app.get("/api/config")
+def get_cfg():
+    return hub.cfg
+
+
+@app.post("/api/config")
+def set_cfg(payload: dict = Body(...)):
+    if "strategy" in payload:
+        hub.cfg["strategy"].update(payload["strategy"])
+    if "ui" in payload:
+        hub.cfg["ui"].update(payload["ui"])
+    save_cfg(hub.cfg)
+    if payload.get("restart"):
+        threading.Thread(target=hub.start_feed, daemon=True).start()
+    return hub.cfg
+
+
+@app.post("/api/feed")
+def set_feed(payload: dict = Body(...)):
+    mode = payload.get("mode", "sim")
+    if mode == "live" and not hub.key:
+        return {"ok": False, "msg": "Add DATABENTO_API_KEY to .env and restart the app"}
+    hub.feed_mode = mode
+    threading.Thread(target=hub.start_feed, daemon=True).start()
+    return {"ok": True, "mode": mode}
+
+
+@app.post("/api/close/{sym}")
+def close_pos(sym: str):
+    return {"ok": hub.engine.manual_close(sym.upper()) if hub.engine else False}
+
+
+@app.get("/api/trades")
+def trades(mode: str | None = None, start: str | None = None, end: str | None = None,
+           symbol: str | None = None):
+    return hub.store.trades(mode, start, end, symbol)
+
+
+@app.get("/api/signals")
+def signals(limit: int = 300, mode: str | None = None):
+    return hub.store.signals(limit, mode)
+
+
+@app.get("/api/report")
+def report(mode: str = "live", start: str | None = None, end: str | None = None):
+    return reports.full(hub.store.trades(mode, start, end))
+
+
+@app.get("/api/report.html")
+def report_html(mode: str = "live", start: str | None = None, end: str | None = None):
+    html = reports.html_report(hub.store.trades(mode, start, end), mode, hub.cfg)
+    fn = f"edge_report_{mode}_{datetime.now():%Y%m%d_%H%M}.html"
+    REPORT_DIR.mkdir(exist_ok=True)
+    (REPORT_DIR / fn).write_text(html, encoding="utf-8")
+    return HTMLResponse(html, headers={"Content-Disposition": f'attachment; filename="{fn}"'})
+
+
+@app.get("/api/trades.csv")
+def trades_csv(mode: str = "live", start: str | None = None, end: str | None = None):
+    return PlainTextResponse(reports.to_csv(hub.store.trades(mode, start, end)),
+                             headers={"Content-Disposition": f'attachment; filename="trades_{mode}.csv"'})
+
+
+@app.post("/api/reset")
+def reset(payload: dict = Body(...)):
+    hub.store.clear(payload.get("mode", "sim"))
+    return {"ok": True}
+
+
+@app.post("/api/backtest")
+def backtest(payload: dict = Body(...)):
+    if hub.backtest_status.get("state") == "running":
+        return {"ok": False, "msg": "Backtest already running"}
+    syms = payload.get("symbols") or hub.cfg["universe"]
+    start, end = payload["start"], payload["end"]
+    use_key = hub.key if payload.get("source", "auto") != "sim" else None
+
+    def prog(st):
+        hub.backtest_status = st
+        if hub.loop and hub.queue:
+            hub.loop.call_soon_threadsafe(hub.queue.put_nowait, {"type": "backtest", "data": st})
+
+    def job():
+        t0 = time.time()
+        try:
+            if payload.get("source") == "yahoo":
+                from . import yahoo
+                res = yahoo.backtest(hub.cfg, hub.store, syms, start, end, prog)
+                if not res.get("ok"):
+                    prog({"state": "error", "msg": res["msg"]})
+                    return
+            else:
+                res = run_backtest(hub.cfg, hub.store, syms, start, end, use_key, hub.dataset, prog)
+            s = reports.stats(hub.store.trades("backtest"))
+            prog({"state": "done", "msg": f"Done in {time.time() - t0:.1f}s ({res.get('source', '')}) - "
+                                         f"{s['trades']} trades, win rate {s['win_rate']}%, net ${s['net_pnl']:,.2f}",
+                  "summary": s})
+        except Exception as e:
+            log.exception("backtest failed")
+            prog({"state": "error", "msg": str(e)})
+
+    prog({"state": "running", "msg": "Starting..."})
+    threading.Thread(target=job, daemon=True).start()
+    return {"ok": True}
