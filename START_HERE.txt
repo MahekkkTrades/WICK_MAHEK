@@ -1,0 +1,44 @@
+EDGE Swing Screener - live paper trading on Databento
+=====================================================
+
+Strategy (config.json, editable in the dashboard under Strategy Settings)
+  - 5-minute candles, TradingView "Swing" indicator, strength 10 left / 10 right (High/Low)
+  - Swing high -> SHORT, swing low -> LONG, at the open of the candle after the swing candle
+  - Stop loss = entry +/- $1 (price < $100), $2 ($100-500), $3 ($500-700)
+  - Target = 1 : 1.5 risk/reward, then the next swing's trade
+  - Entries 04:00-15:45 ET, open trades closed at 15:55 ET, $100 risk per trade
+
+IMPORTANT: a 10/10 swing is only confirmed 10 candles (50 min) after the swing
+candle. Live, the entry/exit for these trades is filled in when the swing is
+confirmed, so the alert arrives late. Paper results = what the chart shows, not
+what you could have clicked in real time. For alerts you can act on, set
+"Swing strength - right bars" to 2 (or choose entry "Open of the very next
+candle after the swing is marked") in Strategy Settings.
+
+1. Install Python 3.11+ (python.org; on Windows tick "Add Python to PATH").
+2. Open the .env file in Notepad and paste your key:   DATABENTO_API_KEY=db-xxxxxxxx
+   Your Databento plan must include LIVE data for the dataset in .env (XNAS.ITCH by default).
+3. Start:
+     Windows:     double-click run_windows.bat
+     Mac/Linux:   bash run_mac_linux.sh
+   The first start installs the packages (needs internet).
+4. Open http://localhost:8000 in your browser. Click "Sound off" once to turn voice alerts on.
+5. Leave it running 04:00-16:00 ET (PC awake). If started mid-day it replays today first.
+
+Where things are
+  - Trade Log (right panel): BOX / ENTRY / EXIT (reason TP / SL / EOD) / SKIP
+  - Paper Trades tab: every trade; Reports tab: daily / weekly / monthly win rate + HTML/CSV export
+  - Backtest tab: test the rules on Databento history (months) or Yahoo (last ~7 days)
+  - Trades are saved in data/trades.db; daily HTML reports in reports/
+
+"A live data license is required" (red status bar)?
+  Your key works, but your Databento account is licensed for HISTORICAL data only.
+  The screener then switches to the free Yahoo 1-minute feed automatically (same
+  strategy, paper trades and alerts, ~1 minute delay; FALLBACK_TO_YAHOO=1 in .env).
+  For true real-time Databento data: databento.com -> portal -> subscribe to a plan
+  that includes LIVE data for the dataset in .env (XNAS.ITCH), and accept the
+  exchange license agreement there. Then restart - nothing else changes.
+  You can also pick the feed in Strategy Settings -> Data feed, or set FEED_MODE=yahoo.
+
+No Databento key? It runs the built-in simulator so you can look around.
+Run the tests:  python tests/test_strategy.py
