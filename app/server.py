@@ -30,8 +30,16 @@ CFG_PATH = ROOT / "config.json"
 REPORT_DIR = ROOT / "reports"
 
 
-def load_cfg() -> dict:
+def load_cfg(store: Store | None = None) -> dict:
     cfg = json.loads(CFG_PATH.read_text())
+    if store is not None and store.pg:
+        # shared cloud database: the saved settings live there, so they survive Render
+        # redeploys (which reset config.json to the GitHub copy) and every teammate sees the same
+        saved = store.get_kv("config")
+        if saved:
+            cfg = json.loads(saved)
+        else:
+            store.set_kv("config", json.dumps(cfg))
     s = cfg.setdefault("strategy", {})
     s.setdefault("skip_intermediate_swings", True)   # strict high/low alternation
     # scale-out ladder: 1R -> book 50%, SL breakeven, TP 1.5R -> book 50%, SL 1R, TP 2R -> 25% ...
@@ -48,15 +56,20 @@ def load_cfg() -> dict:
 
 
 def save_cfg(cfg: dict):
-    CFG_PATH.write_text(json.dumps(cfg, indent=2))
+    if hub.store.pg:
+        hub.store.set_kv("config", json.dumps(cfg))
+    try:
+        CFG_PATH.write_text(json.dumps(cfg, indent=2))
+    except OSError:                    # read-only disk on some hosts: the database copy is enough
+        pass
 
 
 class Hub:
     """Owns engine + feed, fans engine events out to websocket clients."""
 
     def __init__(self):
-        self.cfg = load_cfg()
         self.store = Store(ROOT / "data" / "trades.db")
+        self.cfg = load_cfg(self.store)
         self.key = os.getenv("DATABENTO_API_KEY", "").strip()
         self.dataset = os.getenv("DATABENTO_DATASET", "XNAS.ITCH").strip()
         self.schema = os.getenv("DATABENTO_SCHEMA", "ohlcv-1s").strip()

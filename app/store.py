@@ -1,12 +1,36 @@
-"""SQLite persistence for paper trades and the signal / trade log."""
+"""Persistence for paper trades, the signal / trade log and (in the cloud) the settings.
+
+Two back-ends, same API:
+  * SQLite file  data/trades.db                - default, used when DATABASE_URL is not set
+  * PostgreSQL   DATABASE_URL=postgresql://...   - e.g. a free Neon database, so a Render
+                                                   deployment (whose disk is wiped on every
+                                                   deploy / sleep) keeps its history and
+                                                   teammates all see the same books.
+
+Postgres writes go through a background writer that batches them into one transaction,
+so a slow network never stalls the strategy engine. Reads wait for pending writes first.
+"""
 from __future__ import annotations
 
 import json
+import logging
+import os
+import queue
 import sqlite3
+import ssl
 import threading
+import time
 from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlparse
 
-SCHEMA = """
+log = logging.getLogger("store")
+
+FIELDS = ["id", "mode", "symbol", "side", "box_id", "box_top", "box_bottom", "entry_t",
+          "entry", "sl", "tp", "qty", "risk_per_share", "rr", "status", "exit_t", "exit",
+          "reason", "pnl", "r_multiple", "trade_date",
+          "sl0", "qty_open", "realized", "stage", "sl_r", "fills"]
+
+SQLITE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS trades (
   id TEXT PRIMARY KEY, mode TEXT, symbol TEXT, side TEXT, box_id TEXT,
   box_top REAL, box_bottom REAL, entry_t INTEGER, entry REAL, sl REAL, tp REAL,
@@ -19,39 +43,183 @@ CREATE TABLE IF NOT EXISTS signals (
   msg TEXT, mode TEXT, extra TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ux_signals ON signals(t, symbol, kind, msg, mode);
+CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
 """
-
-FIELDS = ["id", "mode", "symbol", "side", "box_id", "box_top", "box_bottom", "entry_t",
-          "entry", "sl", "tp", "qty", "risk_per_share", "rr", "status", "exit_t", "exit",
-          "reason", "pnl", "r_multiple", "trade_date",
-          "sl0", "qty_open", "realized", "stage", "sl_r", "fills"]
-# columns added after the first release: added to an existing trades.db on start-up
+# columns added after the first release: added to an existing database on start-up
 NEW_COLUMNS = {"sl0": "REAL", "qty_open": "INTEGER", "realized": "REAL DEFAULT 0", "stage": "INTEGER DEFAULT 0",
                "sl_r": "REAL", "fills": "TEXT"}
 
+PG_SCHEMA = [
+    """CREATE TABLE IF NOT EXISTS trades (
+      id TEXT PRIMARY KEY, mode TEXT, symbol TEXT, side TEXT, box_id TEXT,
+      box_top DOUBLE PRECISION, box_bottom DOUBLE PRECISION, entry_t BIGINT, entry DOUBLE PRECISION,
+      sl DOUBLE PRECISION, tp DOUBLE PRECISION, qty INTEGER, risk_per_share DOUBLE PRECISION,
+      rr DOUBLE PRECISION, status TEXT, exit_t BIGINT, exit DOUBLE PRECISION, reason TEXT,
+      pnl DOUBLE PRECISION, r_multiple DOUBLE PRECISION, trade_date TEXT)""",
+    "CREATE INDEX IF NOT EXISTS ix_trades_date ON trades(mode, trade_date)",
+    """CREATE TABLE IF NOT EXISTS signals (
+      id BIGSERIAL PRIMARY KEY, t BIGINT, symbol TEXT, kind TEXT, msg TEXT, mode TEXT, extra TEXT)""",
+    "CREATE UNIQUE INDEX IF NOT EXISTS ux_signals ON signals(t, symbol, kind, msg, mode)",
+    "CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)",
+]
+PG_TYPES = {"REAL": "DOUBLE PRECISION", "INTEGER": "INTEGER"}
+
+UPSERT_TRADE = (f"INSERT INTO trades ({','.join(FIELDS)}) VALUES ({','.join('?' * len(FIELDS))}) "
+                f"ON CONFLICT(id) DO UPDATE SET " + ",".join(f"{f}=excluded.{f}" for f in FIELDS[1:]))
+INSERT_SIGNAL = ("INSERT INTO signals (t,symbol,kind,msg,mode,extra) VALUES (?,?,?,?,?,?) "
+                 "ON CONFLICT DO NOTHING")
+
+
+def _pg_connect(url: str):
+    """Connect with pg8000 (pure Python: installs on any Python version, no compiler)."""
+    import pg8000.dbapi
+    u = urlparse(url)
+    q = {k: v[-1] for k, v in parse_qs(u.query).items()}
+    ctx = None
+    if q.get("sslmode", "require") != "disable":
+        ctx = ssl.create_default_context()
+        if q.get("sslmode") in ("allow", "prefer", "require") and q.get("sslrootcert") is None:
+            # "require" = encrypted, like libpq (which does not verify the certificate either)
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+    return pg8000.dbapi.connect(
+        user=unquote(u.username or ""), password=unquote(u.password or ""),
+        host=u.hostname or "localhost", port=u.port or 5432,
+        database=(u.path or "/postgres").lstrip("/") or "postgres",
+        ssl_context=ctx, timeout=30, application_name="edge-screener")
+
 
 class Store:
-    CSV_DELAY = 1.0   # seconds; batches the rewrite when many trades change at once (backtests)
+    CSV_DELAY = 1.0   # seconds; batches the CSV rewrite when many trades change at once (backtests)
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, url: str | None = None):
         path.parent.mkdir(parents=True, exist_ok=True)
         self.csv_dir = path.parent
-        self.db = sqlite3.connect(str(path), check_same_thread=False)
-        self.db.row_factory = sqlite3.Row
-        self.lock = threading.Lock()
+        self.url = (os.getenv("DATABASE_URL", "") if url is None else url).strip()
+        self.pg = self.url.startswith(("postgres://", "postgresql://"))
+        self.backend = "postgres" if self.pg else "sqlite"
+        self.lock = threading.RLock()            # one connection, used by one thread at a time
         self._dirty: set[str] = set()
         self._timer: threading.Timer | None = None
         self._tlock = threading.Lock()
+        if self.pg:
+            self.db = None
+            self._connect()
+            self._q: queue.Queue = queue.Queue()
+            threading.Thread(target=self._writer, name="pg-writer", daemon=True).start()
+            host = urlparse(self.url).hostname or "?"
+            log.info("trade store: PostgreSQL at %s (shared, survives restarts)", host)
+        else:
+            self.db = sqlite3.connect(str(path), check_same_thread=False)
+            self.db.row_factory = sqlite3.Row
+            with self.lock:
+                self.db.executescript(SQLITE_SCHEMA)
+                have = {r[1] for r in self.db.execute("PRAGMA table_info(trades)")}
+                for col, typ in NEW_COLUMNS.items():
+                    if col not in have:
+                        self.db.execute(f"ALTER TABLE trades ADD COLUMN {col} {typ}")
+                self.db.commit()
+        for m in self._modes():                 # make sure every existing book has its CSV on start-up
+            try:
+                self.write_csv(m)
+            except OSError:
+                pass
+
+    # ------------------------------------------------------------------ postgres plumbing
+    def _connect(self):
+        if self.db is not None:
+            try:
+                self.db.close()
+            except Exception:
+                pass
+        self.db = _pg_connect(self.url)
+        cur = self.db.cursor()
+        for stmt in PG_SCHEMA:
+            cur.execute(stmt)
+        for col, typ in NEW_COLUMNS.items():
+            base, *rest = typ.split(" ", 1)
+            cur.execute(f"ALTER TABLE trades ADD COLUMN IF NOT EXISTS {col} {PG_TYPES.get(base, base)}"
+                        + (" " + rest[0] if rest else ""))
+        self.db.commit()
+
+    def _run(self, fn):
+        """Run fn(cursor) on the shared connection; reconnect once if the server dropped it
+        (free Postgres plans close idle connections)."""
         with self.lock:
-            self.db.executescript(SCHEMA)
-            have = {r[1] for r in self.db.execute("PRAGMA table_info(trades)")}
-            for col, typ in NEW_COLUMNS.items():
-                if col not in have:
-                    self.db.execute(f"ALTER TABLE trades ADD COLUMN {col} {typ}")
-            self.db.commit()
-            modes = [r[0] for r in self.db.execute("SELECT DISTINCT mode FROM trades")]
-        for m in modes:              # make sure every existing book has its CSV on start-up
-            self.write_csv(m)
+            for attempt in (1, 2, 3):
+                try:
+                    cur = self.db.cursor()
+                    out = fn(cur)
+                    self.db.commit()
+                    return out
+                except Exception as e:                       # network / idle-timeout / server restart
+                    try:
+                        self.db.rollback()
+                    except Exception:
+                        pass
+                    if attempt == 3 or not self._transient(e):
+                        raise
+                    log.warning("database connection lost (%s) - reconnecting", e.__class__.__name__)
+                    time.sleep(attempt)
+                    try:
+                        self._connect()
+                    except Exception as ce:
+                        log.warning("reconnect failed: %s", ce)
+
+    @staticmethod
+    def _transient(e: Exception) -> bool:
+        import pg8000.exceptions as pe
+        return isinstance(e, (pe.InterfaceError, OSError, ConnectionError, ssl.SSLError)) or \
+            "network" in str(e).lower() or "connection" in str(e).lower()
+
+    def _writer(self):
+        """Background writer: drain queued writes and commit them in one transaction."""
+        while True:
+            batch = [self._q.get()]
+            try:
+                while len(batch) < 500:
+                    batch.append(self._q.get_nowait())
+            except queue.Empty:
+                pass
+            try:
+                def go(cur):
+                    for sql, params in batch:
+                        cur.execute(sql.replace("?", "%s"), params)
+                self._run(go)
+            except Exception:
+                log.exception("database write failed for %d item(s)", len(batch))
+            finally:
+                for _ in batch:
+                    self._q.task_done()
+
+    def flush(self):
+        """Wait until every queued write is in the database (no-op for SQLite)."""
+        if self.pg:
+            self._q.join()
+
+    # ------------------------------------------------------------------ generic helpers
+    def _write(self, sql: str, params=()):
+        if self.pg:
+            self._q.put((sql, list(params)))
+        else:
+            with self.lock:
+                self.db.execute(sql, params)
+                self.db.commit()
+
+    def _query(self, sql: str, params=()) -> list[dict]:
+        if self.pg:
+            self.flush()
+
+            def go(cur):
+                cur.execute(sql.replace("?", "%s"), list(params))
+                cols = [c[0] for c in cur.description]
+                return [dict(zip(cols, r)) for r in cur.fetchall()]
+            return self._run(go)
+        with self.lock:
+            return [dict(r) for r in self.db.execute(sql, params).fetchall()]
+
+    def _modes(self) -> list[str]:
+        return [r["mode"] for r in self._query("SELECT DISTINCT mode FROM trades")]
 
     # ---- CSV mirror: data/paper_trades_<mode>.csv always holds the full book
     def csv_path(self, mode: str) -> Path:
@@ -82,25 +250,19 @@ class Store:
                 self.write_csv(m)
             except OSError:        # e.g. the CSV is open in Excel: retry on the next change
                 self._schedule_csv(m)
+            except Exception:
+                log.exception("CSV refresh failed")
 
+    # ------------------------------------------------------------------ public API
     def upsert_trade(self, tr):
         d = tr.as_dict() if hasattr(tr, "as_dict") else dict(tr)
-        vals = [d.get(f) for f in FIELDS]
-        q = (f"INSERT INTO trades ({','.join(FIELDS)}) VALUES ({','.join('?' * len(FIELDS))}) "
-             f"ON CONFLICT(id) DO UPDATE SET "
-             + ",".join(f"{f}=excluded.{f}" for f in FIELDS[1:]))
-        with self.lock:
-            self.db.execute(q, vals)
-            self.db.commit()
+        self._write(UPSERT_TRADE, [d.get(f) for f in FIELDS])
         self._schedule_csv(d.get("mode"))
 
     def add_signal(self, item: dict):
         extra = {k: v for k, v in item.items() if k not in ("t", "symbol", "kind", "msg", "mode", "replay")}
-        with self.lock:
-            self.db.execute("INSERT OR IGNORE INTO signals (t,symbol,kind,msg,mode,extra) VALUES (?,?,?,?,?,?)",
-                            (item["t"], item["symbol"], item["kind"], item["msg"],
-                             item.get("mode", "live"), json.dumps(extra)))
-            self.db.commit()
+        self._write(INSERT_SIGNAL, (item["t"], item["symbol"], item["kind"], item["msg"],
+                                    item.get("mode", "live"), json.dumps(extra)))
 
     def trades(self, mode: str | None = None, start: str | None = None,
                end: str | None = None, symbol: str | None = None) -> list[dict]:
@@ -114,23 +276,28 @@ class Store:
         if symbol:
             q += " AND symbol=?"; args.append(symbol)
         q += " ORDER BY entry_t"
-        with self.lock:
-            return [dict(r) for r in self.db.execute(q, args).fetchall()]
+        return self._query(q, args)
 
     def signals(self, limit: int = 300, mode: str | None = None) -> list[dict]:
         q, args = "SELECT * FROM signals", []
         if mode:
             q += " WHERE mode=?"; args.append(mode)
-        q += " ORDER BY id DESC LIMIT ?"; args.append(limit)
-        with self.lock:
-            rows = [dict(r) for r in self.db.execute(q, args).fetchall()]
+        q += " ORDER BY id DESC LIMIT ?"; args.append(int(limit))
+        rows = self._query(q, args)
         for r in rows:
             r.update(json.loads(r.pop("extra") or "{}"))
         return rows
 
     def clear(self, mode: str):
-        with self.lock:
-            self.db.execute("DELETE FROM trades WHERE mode=?", (mode,))
-            self.db.execute("DELETE FROM signals WHERE mode=?", (mode,))
-            self.db.commit()
+        self._write("DELETE FROM trades WHERE mode=?", (mode,))
+        self._write("DELETE FROM signals WHERE mode=?", (mode,))
+        self.flush()
         self._schedule_csv(mode)
+
+    # ---- small key/value store (used for the settings when the database is shared)
+    def get_kv(self, k: str) -> str | None:
+        rows = self._query("SELECT v FROM kv WHERE k=?", (k,))
+        return rows[0]["v"] if rows else None
+
+    def set_kv(self, k: str, v: str):
+        self._write("INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, v))

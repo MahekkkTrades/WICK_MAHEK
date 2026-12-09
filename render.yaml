@@ -1,0 +1,31 @@
+# Render Blueprint: Dashboard -> New -> Blueprint -> pick this repo.
+# Free web service; history lives in a free external Postgres (e.g. Neon) via DATABASE_URL,
+# because a free Render disk is wiped on every deploy / restart / sleep.
+services:
+  - type: web
+    name: edge-swing-screener
+    runtime: python
+    plan: free
+    region: ohio
+    branch: main
+    autoDeploy: true
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.server:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/config
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.7
+      - key: DATABASE_URL          # paste the Neon connection string
+        sync: false
+      - key: DATABENTO_API_KEY     # paste your Databento key
+        sync: false
+      - key: DATABENTO_DATASET
+        value: EQUS.MINI
+      - key: DATABENTO_SCHEMA
+        value: ohlcv-1s
+      - key: FEED_MODE
+        value: auto
+      - key: FALLBACK_TO_YAHOO
+        value: "1"
+      - key: HISTORY_DAYS
+        value: "2"
