@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="midnight">
+<html lang="en" data-theme="light">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -26,11 +26,13 @@
     <div class="kpi-mini"><label>Win rate</label><b id="kWin">—</b></div>
     <div class="kpi-mini"><label>Closed</label><b id="kTrades">0</b></div>
     <div class="kpi-mini"><label>Open</label><b id="kOpen">0</b></div>
+    <div class="kpi-mini day-pill" id="dayPill" title="Today's P&amp;L against the daily loss limit / profit target"><label>Today</label><b id="kDay">—</b></div>
   </div>
   <div class="top-actions">
     <div class="clock" id="clock">--:--:-- ET</div>
     <button class="btn ghost" id="soundBtn" title="Voice + sound alerts">🔇 Sound off</button>
     <select id="themeSel" class="select" title="Theme">
+      <option value="light">☀️ Daylight</option>
       <option value="midnight">🌌 Midnight</option>
       <option value="tv">📈 Terminal Dark</option>
       <option value="neon">⚡ Neon Cyber</option>
@@ -39,7 +41,6 @@
       <option value="pastel-green">🌿 Pastel Green</option>
       <option value="dracula">🧛 Dracula</option>
       <option value="ocean">🌊 Deep Ocean</option>
-      <option value="light">☀️ Daylight</option>
     </select>
   </div>
 </header>
@@ -47,7 +48,7 @@
 <main class="layout">
   <!-- Watchlist -->
   <aside class="panel watch" data-panel="watch">
-    <div class="panel-h"><span class="drag-handle" draggable="true" data-panel-drag="watch" title="Drag to swap this section">⠿ Universe</span><span class="muted" id="wCount">0</span></div>
+    <div class="panel-h"><span class="drag-handle" draggable="true" data-panel-drag="watch" title="Drag to swap this section">⠿ Universe</span><span class="watch-tools"><span class="muted" id="wCount">0</span><button class="icon-btn" id="watchHide" type="button" title="Hide the universe panel">&#x27E8;</button></span></div>
     <form id="addForm" class="add-row">
       <input id="addInput" placeholder="Add symbols: AAPL, NVDA…" autocomplete="off" />
       <button class="btn primary" type="submit">＋</button>
@@ -62,14 +63,16 @@
       <div><i class="sw" style="background:rgba(140,105,70,.45)"></i> Pre-market background</div>
       <div><i class="sw" style="border-top:2px dotted #f59e0b"></i> PDH / PDL (yesterday's high/low)</div>
       <div><i class="sw" style="border-top:2px dotted #a78bfa"></i> PMH / PML (today's pre-market)</div>
+      <div>Swings alternate: high &rarr; low &rarr; high. A second swing high before a swing low (or low before high) is an <b>intermediate</b> swing and is skipped (toggle in Strategy Settings).</div>
       <div>Swings = TradingView <b>Swing</b> indicator pivots (10 bars left, 10 right, source High/Low). Entry at the open of the candle right after the swing candle. SL = entry ± $1 / $2 / $3 by price, target 1:1.5, then the next swing. Note: a 10/10 swing is only confirmed 10 candles later, so live these entries are back-filled (hindsight).</div>
     </div>
+    <div class="col-resizer" id="watchResizer" title="Drag to resize the universe panel (double-click to reset)"></div>
   </aside>
 
   <!-- Chart -->
   <section class="panel chart-panel" data-panel="chart">
     <div class="chart-h">
-      <div class="sym-title"><span class="drag-handle" draggable="true" data-panel-drag="chart" title="Drag to swap this section">⠿</span><b id="chartSym">—</b><span class="tf-badge" id="tfBadge">5m</span>
+      <div class="sym-title"><span class="drag-handle" draggable="true" data-panel-drag="chart" title="Drag to swap this section">⠿</span><button class="btn ghost sm hidden" id="watchShow" type="button" title="Show the universe panel">☰ Universe</button><b id="chartSym">—</b><span class="tf-badge" id="tfBadge">5m</span>
         <span class="ohlc" id="ohlc"></span><span class="ohlc" id="lvls"></span></div>
       <div class="chart-tools">
         <label class="chk" title="Update the forming 5-minute candle every second (off = candles appear only when each 5-minute bar closes)"><input type="checkbox" id="optLive" checked /> Live candle</label>
@@ -95,7 +98,7 @@
   <aside class="panel log" data-panel="log">
     <div class="panel-h"><span class="drag-handle" draggable="true" data-panel-drag="log" title="Drag to swap this section">⠿ Trade Log</span>
       <select id="logFilter" class="select sm">
-        <option value="all">All</option><option value="trades">Entries/Exits</option><option value="BOX">Boxes</option><option value="MISS">Missed (no touch)</option>
+        <option value="all">All</option><option value="trades">Entries/Exits</option><option value="SCALE">Partial bookings</option><option value="BOX">Boxes</option><option value="MISS">Missed (no touch)</option>
       </select>
     </div>
     <div id="logList" class="log-list"></div>
@@ -103,6 +106,7 @@
 
   <!-- Bottom tabs -->
   <section class="panel bottom" data-panel="bottom">
+    <div class="row-resizer" id="bottomResizer" title="Drag to resize this panel (double-click to reset)"></div>
     <nav class="tabs">
       <button class="panel-grip" type="button" draggable="true" data-panel-drag="bottom" title="Drag to swap this section" aria-label="Drag to move this section">⠿</button>
       <button class="tab active" data-tab="trades">Paper Trades</button>
@@ -110,15 +114,18 @@
       <button class="tab" data-tab="backtest">Backtest</button>
       <button class="tab" data-tab="settings">Strategy Settings</button>
       <div class="tab-spacer"></div>
+      <button class="btn ghost sm" id="dlTradesCsv" type="button" title="Download every paper trade in the selected book as a CSV file (also saved in data/paper_trades_&lt;book&gt;.csv)">⬇ Download CSV</button>
       <select id="modeSel" class="select sm" title="Which trade book to show">
         <option value="live">Live book</option><option value="sim">Simulator book</option><option value="backtest">Backtest book</option><option value="yahoo">Yahoo real-data book</option>
       </select>
+      <button class="icon-btn" id="bottomMax" type="button" title="Make this panel taller / back">&#x2922;</button>
+      <button class="icon-btn" id="bottomFold" type="button" title="Collapse this panel to its tab bar">&#x25BE;</button>
     </nav>
 
     <div class="tab-body" id="tab-trades">
       <table class="grid"><thead><tr>
         <th>Entry time (ET)</th><th>Symbol</th><th>Side</th><th>Qty</th><th>Entry</th><th>SL</th><th>TP</th><th>Risk/sh</th>
-        <th>Exit</th><th>Reason</th><th>P&amp;L</th><th>R</th><th></th></tr></thead>
+        <th>Exit</th><th>Reason</th><th>Booked</th><th>P&amp;L</th><th>R</th><th></th></tr></thead>
         <tbody id="tradeRows"></tbody></table>
     </div>
 
@@ -136,7 +143,7 @@
       </div>
       <div class="kpi-grid" id="repKpis"></div>
       <div class="rep-split">
-        <div class="eq-card"><div class="muted sm-t">Equity curve</div><div id="eqChart"></div></div>
+        <div class="eq-card"><div class="eq-h"><span class="muted sm-t">Equity curve <small>(ET, at each trade exit)</small></span><span class="eq-info" id="eqInfo">Hover the curve to see when each profit / loss was made</span></div><div id="eqChart"></div></div>
         <div class="rep-table"><table class="grid" id="repTable"></table></div>
       </div>
     </div>
@@ -167,6 +174,7 @@
           <label>Min wick $<input type="number" step="0.01" id="s_min_wick" /></label>
           <label class="chk"><input type="checkbox" id="s_rth_only" /> Swings from regular hours only</label>
           <label class="chk"><input type="checkbox" id="s_swing_reset_daily" /> Restart swing count each day</label>
+          <label class="chk" title="A swing high must be followed by a swing low (and vice versa). A second high before any low is skipped - no box, no trade."><input type="checkbox" id="s_skip_intermediate_swings" /> Skip intermediate swings (high &rarr; low &rarr; high only)</label>
         </div>
         <div class="set-card">
           <h4>Risk &amp; trade</h4>
@@ -177,6 +185,22 @@
           <label>$ risk / trade<input type="number" id="s_risk_usd" /></label>
           <label>Fixed shares<input type="number" id="s_fixed_qty" /></label>
           <label class="chk"><input type="checkbox" id="s_one_trade_per_symbol" /> One open trade per symbol</label>
+        </div>
+        <div class="set-card">
+          <h4>Scale-out &amp; trailing stop <small>(R = original risk)</small></h4>
+          <label class="chk"><input type="checkbox" id="s_scale_out_enabled" /> Use the scale-out ladder</label>
+          <label>First target (R)<input type="number" step="0.1" min="0.1" id="s_scale_first_r" /></label>
+          <label>Each next target + (R)<input type="number" step="0.1" min="0.05" id="s_scale_step_r" /></label>
+          <label>Book % of what is left<input type="text" id="s_scale_book_pcts" placeholder="50,50,25" /></label>
+          <div class="muted sm-t" id="scaleHint"></div>
+        </div>
+        <div class="set-card">
+          <h4>Daily limits <small>(all symbols, booked + open P&amp;L)</small></h4>
+          <label class="chk"><input type="checkbox" id="s_daily_loss_enabled" /> Lock trading after a daily loss</label>
+          <label>Max loss / day ($)<input type="number" min="0" step="50" id="s_daily_loss_usd" /></label>
+          <label class="chk"><input type="checkbox" id="s_daily_profit_enabled" /> Lock trading after a daily profit</label>
+          <label>Profit target / day ($)<input type="number" min="0" step="100" id="s_daily_profit_usd" /></label>
+          <div class="muted sm-t">When the day reaches the limit, every open trade is closed at the last price and no new trades are taken until the next day.</div>
         </div>
         <div class="set-card">
           <h4>Session (ET)</h4>

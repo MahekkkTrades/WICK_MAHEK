@@ -31,7 +31,20 @@ REPORT_DIR = ROOT / "reports"
 
 
 def load_cfg() -> dict:
-    return json.loads(CFG_PATH.read_text())
+    cfg = json.loads(CFG_PATH.read_text())
+    s = cfg.setdefault("strategy", {})
+    s.setdefault("skip_intermediate_swings", True)   # strict high/low alternation
+    # scale-out ladder: 1R -> book 50%, SL breakeven, TP 1.5R -> book 50%, SL 1R, TP 2R -> 25% ...
+    s.setdefault("scale_out_enabled", True)
+    s.setdefault("scale_first_r", 1.0)
+    s.setdefault("scale_step_r", 0.5)
+    s.setdefault("scale_book_pcts", "50,50,25")
+    # daily limits: stop trading (and flatten) once the day is -$500 or +$3000
+    s.setdefault("daily_loss_enabled", True)
+    s.setdefault("daily_loss_usd", 500)
+    s.setdefault("daily_profit_enabled", True)
+    s.setdefault("daily_profit_usd", 3000)
+    return cfg
 
 
 def save_cfg(cfg: dict):
@@ -163,7 +176,7 @@ async def ticker():
         eng = hub.engine
         with eng.lock:
             forming = {s: st.forming.as_dict() for s, st in eng.symbols.items() if st.forming}
-        await broadcast({"type": "tick", "data": {"forming": forming, "watch": eng.snapshot()}})
+        await broadcast({"type": "tick", "data": {"forming": forming, "watch": eng.snapshot(), "day": eng.day_status()}})
         if n % 120 == 0:
             try:
                 hub.auto_report()
@@ -219,6 +232,7 @@ def state():
         "status": hub.feed_status,
         "trade_mode": hub.engine.mode if hub.engine else None,
         "watch": hub.engine.snapshot() if hub.engine else [],
+        "day": hub.engine.day_status() if hub.engine else None,
         "backtest": hub.backtest_status,
     }
 
@@ -305,8 +319,12 @@ def report_html(mode: str = "live", start: str | None = None, end: str | None = 
 
 @app.get("/api/trades.csv")
 def trades_csv(mode: str = "live", start: str | None = None, end: str | None = None):
-    return PlainTextResponse(reports.to_csv(hub.store.trades(mode, start, end)),
-                             headers={"Content-Disposition": f'attachment; filename="trades_{mode}.csv"'})
+    fn = f"{hub.store.csv_path(mode).stem}_{datetime.now():%Y%m%d_%H%M}.csv"   # sanitised name
+    if start or end:   # filtered export: build it on the fly
+        return Response(reports.to_csv(hub.store.trades(mode, start, end)), media_type="text/csv",
+                        headers={"Content-Disposition": f'attachment; filename="{fn}"'})
+    # full book: refresh the stored data/paper_trades_<mode>.csv and send that file
+    return FileResponse(hub.store.write_csv(mode), media_type="text/csv", filename=fn)
 
 
 @app.post("/api/reset")

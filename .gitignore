@@ -13,3 +13,5 @@ results/
 results_rr/
 results_rr_SAMPLE_4weeks/
 reports/
+data/*.csv
+data/*.tmp

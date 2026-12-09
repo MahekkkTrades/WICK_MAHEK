@@ -50,7 +50,9 @@ def stats(trades: list[dict]) -> dict:
         "max_drawdown": round(mdd, 2),
         "tp": sum(1 for t in closed if t["reason"] == "TP"),
         "sl": sum(1 for t in closed if t["reason"] == "SL"),
-        "eod": sum(1 for t in closed if t["reason"] in ("EOD", "MANUAL")),
+        "trail": sum(1 for t in closed if t["reason"] == "TRAIL"),   # stopped by a trailed stop
+        "scaled": sum(1 for t in closed if (t.get("stage") or 0) > 0),  # hit at least one ladder target
+        "eod": sum(1 for t in closed if t["reason"] in ("EOD", "MANUAL", "DAYLOSS", "DAYPROFIT")),
         "long": sum(1 for t in closed if t["side"] == "LONG"),
         "short": sum(1 for t in closed if t["side"] == "SHORT"),
     }
@@ -74,7 +76,8 @@ def equity(trades: list[dict]) -> list[dict]:
     eq, out = 0.0, []
     for t in sorted((t for t in trades if t["status"] == "CLOSED"), key=lambda x: x["exit_t"]):
         eq += t["pnl"]
-        out.append({"time": t["exit_t"], "value": round(eq, 2)})
+        out.append({"time": t["exit_t"], "value": round(eq, 2), "pnl": round(t["pnl"], 2),
+                    "symbol": t["symbol"], "side": t["side"], "reason": t["reason"]})
     return out
 
 
@@ -91,8 +94,12 @@ def full(trades: list[dict]) -> dict:
 
 def to_csv(trades: list[dict]) -> str:
     buf = io.StringIO()
-    if not trades:
-        return "no trades\n"
+    if not trades:   # header only, so the file still opens cleanly in Excel
+        csv.writer(buf).writerow(["id", "mode", "symbol", "side", "box_id", "box_top", "box_bottom", "entry_t",
+                                  "entry", "sl", "tp", "qty", "risk_per_share", "rr", "status", "exit_t", "exit",
+                                  "reason", "pnl", "r_multiple", "trade_date", "sl0", "qty_open", "realized",
+                                  "stage", "sl_r", "fills", "entry_time", "exit_time"])
+        return buf.getvalue()
     w = csv.DictWriter(buf, fieldnames=list(trades[0].keys()) + ["entry_time", "exit_time"])
     w.writeheader()
     for t in trades:
@@ -103,19 +110,42 @@ def to_csv(trades: list[dict]) -> str:
     return buf.getvalue()
 
 
-def _svg_equity(points: list[dict], w=900, h=220) -> str:
+def _svg_equity(points: list[dict], w=900, h=240) -> str:
+    """Equity curve; x axis = trade exits in time order, labelled with ET date/time.
+    Hover a dot for the exact time, symbol and P&L of that trade."""
     if len(points) < 2:
         return "<p class='muted'>Not enough closed trades for an equity curve yet.</p>"
     vals = [0.0] + [p["value"] for p in points]
     lo, hi = min(vals), max(vals)
     rng = (hi - lo) or 1
-    pts = " ".join(f"{i * (w - 20) / (len(vals) - 1) + 10:.1f},{h - 10 - (v - lo) / rng * (h - 20):.1f}"
-                   for i, v in enumerate(vals))
-    zero_y = h - 10 - (0 - lo) / rng * (h - 20)
+    top, bot = 10, h - 34                      # room for the date axis
+    X = lambda i: i * (w - 20) / (len(vals) - 1) + 10
+    Y = lambda v: bot - (v - lo) / rng * (bot - top)
+    pts = " ".join(f"{X(i):.1f},{Y(v):.1f}" for i, v in enumerate(vals))
     col = "#22c55e" if vals[-1] >= 0 else "#ef4444"
-    return (f"<svg viewBox='0 0 {w} {h}' width='100%' height='{h}'>"
-            f"<line x1='10' x2='{w - 10}' y1='{zero_y:.1f}' y2='{zero_y:.1f}' stroke='#555' stroke-dasharray='4 4'/>"
-            f"<polyline fill='none' stroke='{col}' stroke-width='2.5' points='{pts}'/></svg>")
+    dt = lambda t: datetime.fromtimestamp(t, NY)
+    dots, ticks, last_day = "", "", None
+    n_ticks = max(1, len(points) // 8)
+    for i, p in enumerate(points, start=1):
+        d = dt(p["time"])
+        sign = "+" if p["pnl"] >= 0 else "-"
+        dots += (f"<circle cx='{X(i):.1f}' cy='{Y(p['value']):.1f}' r='3' fill='{'#22c55e' if p['pnl'] >= 0 else '#ef4444'}'>"
+                 f"<title>{d:%a %d %b %Y %H:%M} ET - {html.escape(str(p.get('symbol', '')))} {p.get('side', '')} "
+                 f"{p.get('reason') or ''}: {sign}${abs(p['pnl']):,.2f} | equity ${p['value']:,.2f}</title></circle>")
+        day = d.date()
+        if day != last_day or i % n_ticks == 0 or i == len(points):
+            lab = f"{d:%d %b}" if day != last_day else f"{d:%H:%M}"
+            ticks += (f"<line x1='{X(i):.1f}' x2='{X(i):.1f}' y1='{bot}' y2='{bot + 4}' stroke='#888'/>"
+                      f"<text x='{X(i):.1f}' y='{bot + 16}' font-size='10' fill='#888' text-anchor='middle'>{lab}</text>")
+            last_day = day
+    first, last = dt(points[0]["time"]), dt(points[-1]["time"])
+    return (f"<svg viewBox='0 0 {w} {h}' width='100%' height='{h}' font-family='Inter,Segoe UI,sans-serif'>"
+            f"<line x1='10' x2='{w - 10}' y1='{Y(0):.1f}' y2='{Y(0):.1f}' stroke='#555' stroke-dasharray='4 4'/>"
+            f"<polyline fill='none' stroke='{col}' stroke-width='2.5' points='{pts}'/>{dots}"
+            f"<line x1='10' x2='{w - 10}' y1='{bot}' y2='{bot}' stroke='#888'/>{ticks}"
+            f"<text x='10' y='{h - 2}' font-size='10' fill='#888'>{first:%a %d %b %Y %H:%M} ET</text>"
+            f"<text x='{w - 10}' y='{h - 2}' font-size='10' fill='#888' text-anchor='end'>{last:%a %d %b %Y %H:%M} ET</text></svg>"
+            "<p class='muted' style='font-size:11px'>Hover a dot for the date, time, symbol and P&amp;L of that trade.</p>")
 
 
 def _table(rows: list[dict], first: str) -> str:
