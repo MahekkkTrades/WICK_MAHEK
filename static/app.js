@@ -541,14 +541,31 @@ async function loadTrades() {
     <td class="${t.r_multiple > 0 ? 'pos' : t.r_multiple < 0 ? 'neg' : ''}">${t.status === 'CLOSED' ? (t.r_multiple >= 0 ? '+' : '') + fmt(t.r_multiple) + 'R' : ''}</td>
     <td>${t.status === 'OPEN' && t.mode === S.tradeMode ? `<button class="btn danger sm" onclick="closePos('${t.symbol}')">Close</button>` : ''}</td></tr>`).join('')
     || '<tr><td colspan="14" class="muted" style="text-align:center;padding:20px">No paper trades in this book yet.</td></tr>';
-  // whole selected book: net = gross profit - gross loss (losses always included)
-  const cl = rows.filter(t => t.status === 'CLOSED');
+  S.bookRows = rows; setKpis();
+}
+/* top KPI strip. The running book shows TODAY only, so it adds up with the Today pill:
+   Booked today (closed trades + shares already sold from open trades) + open P&L = Today.
+   Other books (backtest / sim history) show the whole book. Totals per day: Reports tab. */
+function setKpis() {
+  const all = S.bookRows || [], running = S.mode === S.tradeMode && S.today;
+  const rows = running ? all.filter(t => t.trade_date === S.today) : all;
+  const cl = rows.filter(t => t.status === 'CLOSED'), op = rows.filter(t => t.status !== 'CLOSED');
   const gw = cl.filter(t => t.pnl > 0).reduce((a, t) => a + t.pnl, 0), gl = cl.filter(t => t.pnl <= 0).reduce((a, t) => a + t.pnl, 0);
-  const nW = cl.filter(t => t.pnl > 0).length, nL = cl.length - nW, net = gw + gl;
-  $('#kToday').textContent = money(net); $('#kToday').className = net > 0 ? 'pos' : net < 0 ? 'neg' : '';
+  const part = op.reduce((a, t) => a + (+t.realized || 0), 0);
+  const nW = cl.filter(t => t.pnl > 0).length, nL = cl.length - nW, booked = gw + gl + part;
+  const w = running ? 'today' : 'book';
+  $('#lBooked').textContent = running ? 'Booked today' : 'Net P&L (book)';
+  $('#lGross').textContent = `Closed ${w} W / L`;
+  $('#lWin').textContent = `Win rate ${w}`;
+  $('#lTrades').textContent = `Trades ${w}`;
+  $('#kToday').textContent = money(booked); $('#kToday').className = booked > 0 ? 'pos' : booked < 0 ? 'neg' : '';
+  $('#kpBooked').title = running
+    ? `Closed trades today ${money(gw + gl)} + shares already sold from open trades ${money(part)}.
+Today (right) = this + the open positions' P&L.`
+    : `All ${S.mode} trades: closed ${money(gw + gl)}` + (part ? ` + partly booked open trades ${money(part)}` : '');
   $('#kWin').textContent = cl.length ? `${Math.round(nW / cl.length * 100)}% (${nW}W/${nL}L)` : '—';
   $('#kGross').innerHTML = `<span class="pos">${money(gw)}</span> / <span class="neg">${money(gl)}</span>`;
-  $('#kTrades').textContent = `${cl.length}` + (rows.length > cl.length ? ` +${rows.length - cl.length} open` : '');
+  $('#kTrades').textContent = `${cl.length} closed` + (op.length ? ` +${op.length} open` : '');
 }
 async function loadReport() {
   const r = await api(`/api/report?mode=${S.mode}`);
@@ -618,6 +635,7 @@ function tierTable(id, key, valKey, label) {
 /* today's P&L vs the daily limits (top bar) */
 function setDay(d) {
   if (!d || !d.day) return;
+  if (S.today !== d.day) { S.today = d.day; setKpis(); }
   const el = $('#kDay'), pill = $('#dayPill'), lim = [];
   const usd = (v) => '$' + Math.round(v).toLocaleString();
   if (d.loss_on) lim.push('-' + usd(d.loss));

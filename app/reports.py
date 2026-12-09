@@ -52,7 +52,7 @@ def stats(trades: list[dict]) -> dict:
         "sl": sum(1 for t in closed if t["reason"] == "SL"),
         "trail": sum(1 for t in closed if t["reason"] == "TRAIL"),   # stopped by a trailed stop
         "scaled": sum(1 for t in closed if (t.get("stage") or 0) > 0),  # hit at least one ladder target
-        "eod": sum(1 for t in closed if t["reason"] in ("EOD", "MANUAL", "DAYLOSS", "DAYPROFIT")),
+        "eod": sum(1 for t in closed if t["reason"] in ("EOD", "MANUAL", "DAYLOSS", "DAYPROFIT", "RESTART")),
         "long": sum(1 for t in closed if t["side"] == "LONG"),
         "short": sum(1 for t in closed if t["side"] == "SHORT"),
     }

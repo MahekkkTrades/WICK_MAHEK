@@ -828,3 +828,22 @@ class Engine:
                     "levels": self.levels(st),
                 })
             return out
+
+
+def settle_trade(d: dict, ts: int, price: float, reason: str) -> dict:
+    """Close a stored trade row (dict) at `price` with the same P&L maths as Engine._exit.
+    Used for trades left OPEN when the screener was not running at the close."""
+    d = dict(d)
+    sign = 1 if d["side"] == "LONG" else -1
+    qty, stage = int(d.get("qty") or 0), int(d.get("stage") or 0)
+    rest = int(d.get("qty_open") or 0) or (0 if stage else qty)
+    total = float(d.get("realized") or 0) + (price - d["entry"]) * sign * rest
+    booked = qty - rest
+    avg = d["entry"] + sign * (total / qty) if qty else price
+    if rest and booked:
+        d["fills"] = f"{d.get('fills') or ''}; {datetime.fromtimestamp(ts, NY):%H:%M} @ {price:.2f} x {rest} ({reason})"
+    d.update(status="CLOSED", exit_t=int(ts), reason=reason, exit=round(avg if booked else price, 4),
+             qty_open=0, pnl=round(total, 2))
+    rps = d.get("risk_per_share")
+    d["r_multiple"] = round(total / (rps * qty), 3) if rps and qty else 0.0
+    return d

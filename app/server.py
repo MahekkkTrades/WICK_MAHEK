@@ -8,7 +8,7 @@ import os
 import threading
 import time
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -19,7 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from . import reports
 from .feeds import DatabentoFeed, SimFeed, YahooLiveFeed, run_backtest
 from .store import Store
-from .strategy import Engine, NY
+from .strategy import Engine, NY, settle_trade, _hm
 
 ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / ".env")
@@ -108,6 +108,8 @@ class Hub:
             log.warning("Databento: %s -> falling back to Yahoo 1-minute feed", st.get("msg"))
             threading.Thread(target=self.start_feed, daemon=True).start()
         self.feed_status = st
+        if st.get("state") == "live" and st.get("resync") and self.engine and self.engine.mode == "live":
+            threading.Thread(target=self.close_stale_trades, args=(self.engine,), daemon=True).start()
         if self.loop and self.queue:
             self.loop.call_soon_threadsafe(self.queue.put_nowait, {"type": "status", "data": st})
             if st.get("resync"):
@@ -135,6 +137,68 @@ class Hub:
                 self.feed = SimFeed(self.engine, syms, self.on_status,
                                     speed=float(os.getenv("SIM_SPEED", "1")))
             self.feed.start()
+
+    # ------------------------------------------------ stuck trades after a restart
+    def close_stale_trades(self, eng: Engine):
+        """Trades still OPEN in the book but not held by the engine were left behind because the
+        screener was stopped before the close (or restarted with other settings).
+        Earlier days: closed as EOD at that day's last 1-minute price before flatten_time.
+        Today: closed as RESTART at the current price."""
+        with self.restart_lock:
+            if eng is not self.engine:
+                return
+            held = {s.position.id for s in eng.symbols.values() if s.position}
+            stale = [t for t in self.store.trades(mode=eng.mode) if t["status"] != "CLOSED" and t["id"] not in held]
+        if not stale:
+            return
+        today = datetime.now(NY).strftime("%Y-%m-%d")
+        flat = _hm(self.cfg["strategy"].get("flatten_time", "15:55"))
+        done, left = 0, 0
+        for day in sorted({t["trade_date"] for t in stale}):
+            rows = [t for t in stale if t["trade_date"] == day]
+            if day >= today:
+                px = {t["symbol"]: (int(time.time()), eng.symbols[t["symbol"]].last) for t in rows
+                      if t["symbol"] in eng.symbols and eng.symbols[t["symbol"]].last is not None}
+                reason = "RESTART"
+            else:
+                px, reason = self._day_close(day, sorted({t["symbol"] for t in rows}), flat), "EOD"
+            for t in rows:
+                if t["symbol"] not in px:
+                    left += 1
+                    continue
+                ts, price = px[t["symbol"]]
+                c = settle_trade(t, ts, price, reason)
+                self.store.upsert_trade(c)
+                self.store.add_signal({"t": ts, "symbol": c["symbol"], "kind": "EXIT", "mode": c["mode"],
+                                       "msg": f"{c['side']} closed {reason} @ {price:.2f} (screener was not running)"
+                                              f" | P&L ${c['pnl']:+.2f} ({c['r_multiple']:+.2f}R)",
+                                       "side": c["side"], "reason": reason, "pnl": c["pnl"]})
+                done += 1
+        self.store.flush()
+        log.info("closed %d trade(s) left open from earlier runs; %d without a price", done, left)
+        if done and self.loop and self.queue:
+            self.loop.call_soon_threadsafe(self.queue.put_nowait, {"type": "resync", "data": {}})
+
+    def _day_close(self, day: str, syms: list[str], flat_min: int) -> dict:
+        """{symbol: (ts, price)} = last 1-minute close at or before flatten_time on `day`."""
+        if not self.key:
+            return {}
+        try:
+            import databento as db
+            d0 = datetime.fromisoformat(day).replace(tzinfo=NY)
+            end = d0.replace(hour=flat_min // 60, minute=flat_min % 60)
+            start = end - timedelta(hours=1)
+            df = db.Historical(self.key).timeseries.get_range(
+                dataset=self.dataset, schema="ohlcv-1m", symbols=syms,
+                start=start.isoformat(), end=end.isoformat()).to_df()
+        except Exception as e:
+            log.warning("could not fetch %s closing prices: %s", day, e)
+            return {}
+        out = {}
+        if df is not None and not df.empty:
+            for ts, row in zip(df.sort_index().index, df.sort_index().itertuples(index=False)):
+                out[str(row.symbol)] = (int(ts.timestamp()) + 60, float(row.close))   # bar close time
+        return out
 
     def history(self, sym: str) -> dict:
         return (self.feed.history.get(sym) if self.feed else None) or {}
