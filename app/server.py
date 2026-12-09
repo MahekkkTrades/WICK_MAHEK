@@ -201,6 +201,17 @@ app = FastAPI(title="Edge Swing Screener", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
 
 
+@app.middleware("http")
+async def no_stale_pages(request, call_next):
+    """Browsers must re-check the page, JS and CSS on every load (cheap: unchanged files
+    answer 304 via ETag), so a code update shows up on a normal refresh - no Ctrl+F5."""
+    resp = await call_next(request)
+    p = request.url.path
+    if p == "/" or (p.startswith("/static/") and not p.startswith("/static/vendor/")):
+        resp.headers["Cache-Control"] = "no-cache"
+    return resp
+
+
 @app.get("/")
 def index():
     return FileResponse(ROOT / "static" / "index.html")

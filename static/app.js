@@ -434,6 +434,9 @@ async function loadChart(sym) {
   S.bars = d.bars || []; S.swings = d.swings || []; S.boxes = d.boxes || []; S.trades = d.trades || [];
   S.hSwings = d.history_swings || []; S.hBoxes = d.history_boxes || [];
   candle.setData(S.bars); setVolume(); setEma(); setMarkers(); setPosition(); levelKey = ''; setLevels(d.levels);
+  // A dragged/zoomed price axis switches auto-scale off and keeps the old symbol's price range,
+  // so a new symbol would open on an empty area. Always re-centre on the new symbol's prices.
+  chart.priceScale('right').applyOptions({ autoScale: true });
   if (S.bars.length) {
     if (S.tradeMode === 'yahoo') {   // past day: show that day's whole session
       const last = S.bars[S.bars.length - 1].time, dayStart = last - 16 * 3600;
