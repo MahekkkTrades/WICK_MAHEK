@@ -223,9 +223,9 @@ table.grid { width: 100%; border-collapse: collapse; font-size: 11.5px; }
 .kpi { padding: 8px 10px; border-radius: 10px; background: color-mix(in srgb, var(--bg2) 75%, transparent); border: 1px solid var(--panel-b); }
 .kpi .k { font-size: 10px; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; }
 .kpi .v { font: 700 16px "JetBrains Mono", monospace; margin-top: 2px; }
-.rep-split { display: grid; grid-template-columns: 1fr 1.3fr; gap: 10px; }
+.rep-split { display: grid; grid-template-columns: 1fr; gap: 10px; }   /* chart full width, table below */
 .eq-card { border: 1px solid var(--panel-b); border-radius: 10px; padding: 8px; }
-#eqChart { height: 190px; }
+#eqChart { height: 280px; }
 .eq-h { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; flex-wrap: wrap; margin-bottom: 4px; }
 .eq-info { font: 600 11px "JetBrains Mono", monospace; color: var(--muted); }
 .rep-table { max-height: 170px; overflow: auto; }
@@ -294,3 +294,23 @@ html { --pre-bg: rgba(140,105,70,.30); --post-bg: rgba(90,90,150,.16); }
 
 .log-item.MISS { border-left-color: var(--muted); opacity: .7; }
 .log-item.INFO { border-left-color: var(--accent2); background: color-mix(in srgb, var(--accent2) 10%, transparent); }
+
+/* top bar: today's booked / open / net P&L */
+.kpi-mini small { font-size: 10px; margin-left: 5px; font-family: "JetBrains Mono", monospace; color: var(--muted); white-space: nowrap; }
+#stopBtn.on { background: var(--accent); color: #fff; border-color: var(--accent); }
+#killBtn, #stopBtn, #soundBtn { white-space: nowrap; }
+/* duplicate symbol typed into the universe */
+@keyframes dupFlash { 0%, 60% { background: rgba(245, 158, 11, .45); box-shadow: inset 3px 0 0 #f59e0b; } 100% { background: transparent; box-shadow: none; } }
+.w-row.dup-flash { animation: dupFlash 2.4s ease-out; }
+#repTable tbody tr { cursor: pointer; }
+.warn-t { color: #b45309; background: rgba(245, 158, 11, .12); border-radius: 6px; padding: 6px 8px; }
+
+/* report chart */
+.eq-card { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.eq-h .seg.sm button { padding: 3px 9px; font-size: 11px; }
+.eq-sum { font: 600 11px "JetBrains Mono", monospace; color: var(--muted); order: 3; flex-basis: 100%; }
+.eq-wrap { position: relative; }
+.eq-tip { position: absolute; z-index: 5; pointer-events: none; background: var(--panel); border: 1px solid var(--panel-b); border-radius: 8px;
+  padding: 7px 9px; font: 11px/1.5 "JetBrains Mono", monospace; box-shadow: 0 6px 18px rgba(0,0,0,.18); white-space: nowrap; }
+.eq-info { font: 11px "JetBrains Mono", monospace; color: var(--muted); }
+@media (max-width: 1300px) { .rep-split { grid-template-columns: 1fr; } }

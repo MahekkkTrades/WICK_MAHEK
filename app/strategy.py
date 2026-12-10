@@ -61,6 +61,7 @@ from __future__ import annotations
 
 import math
 import threading
+import time
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from typing import Callable, Optional
@@ -195,6 +196,7 @@ class SymbolState:
         self.subs: list[tuple] = []        # recent sub-bars (ts,o,h,l,c) for back-filled entries
         self.last_exit_t: int = 0
         self.last_swing_kind: Optional[str] = None  # "high" | "low" of the last structural swing
+        self.last_swing_price: Optional[float] = None  # price of that swing (extreme of the current leg)
         # key levels
         self.pdh: Optional[float] = None    # previous session (RTH) high
         self.pdl: Optional[float] = None
@@ -220,7 +222,13 @@ class Engine:
         # daily limits: P&L already booked per NY date, and the reason a day was locked
         self.day_booked: dict[str, float] = {}
         self.day_lock: dict[str, str] = {}
+        self.day_tier: dict[str, bool] = {}        # first profit tier (partial close) done for the day
         self.cur_day: Optional[str] = None
+        # user controls (kill switch / stop for the day / manual close), time-stamped so a
+        # replay after a restart repeats them at the same moment: [{t, kind, symbol}]
+        self.controls: list[dict] = []
+        self._ctl_done = 0
+        self.last_ts = 0
 
     # ------------------------------------------------------------------ utils
     @property
@@ -260,6 +268,8 @@ class Engine:
             if st.day != day:
                 self._new_day(st, day, ts, replay)
 
+            if self._ctl_done < len(self.controls):
+                self._run_controls(ts, replay)
             if st.forming is not None and bucket != st.forming.t:
                 self._close_bar(st, replay)
             late = bool(st.bars) and bucket <= st.bars[-1].t and st.forming is None
@@ -294,6 +304,7 @@ class Engine:
                 st.rth_hi = h if st.rth_hi is None else max(st.rth_hi, h)
                 st.rth_lo = l if st.rth_lo is None else min(st.rth_lo, l)
             self.cur_day = day
+            self.last_ts = max(self.last_ts, ts)
             self._check_day_limits(ts, replay)
 
     def on_clock(self, now: int, replay: bool = False):
@@ -329,6 +340,7 @@ class Engine:
         if self.s.get("swing_reset_daily", False):
             st.swing_bars = []
             st.last_swing_kind = None
+            st.last_swing_price = None
         self._ev("levels", {"symbol": st.symbol, "levels": self.levels(st)}, replay)
 
     # ------------------------------------------------------------- levels
@@ -393,21 +405,41 @@ class Engine:
         if all(c.l < b.l for b in left) and all(c.l <= b.l for b in right):
             self._on_swing(st, c, "low", created_t, replay)
 
+    def _atr(self, st: SymbolState, n: int = 78) -> float:
+        """Average true range of the strategy-timeframe swing bars, over the session so far
+        (up to n bars = one 5-minute session). A long average does not shrink inside a
+        consolidation, so small range-bound swings stand out against it."""
+        b = st.swing_bars[-(n + 1):]
+        if len(b) < 2:
+            return 0.0
+        trs = [max(x.h, y.c) - min(x.l, y.c) for y, x in zip(b, b[1:])]
+        return sum(trs) / len(trs)
+
     def _on_swing(self, st: SymbolState, c: Bar, kind: str, created_t: int, replay: bool):
         # Strict alternation: swing high -> swing low -> swing high ... A second swing high
         # before any swing low (or a second low before any high) is "intermediate": it gets
         # no box and no trade. The first swing of each leg is kept, and the decision is made
         # at confirmation time, so live and backtest agree and a traded swing never vanishes.
-        intermediate = (self.s.get("skip_intermediate_swings", True)
-                        and st.last_swing_kind == kind)
-        if not intermediate:
-            st.last_swing_kind = kind
+        # Range-bound filter: a swing only starts a new leg when it is at least k x ATR away
+        # from the previous swing (the other side). Smaller swings are the noise of a
+        # consolidation: no box, no trade, and the leg keeps its old extreme.
+        price = c.h if kind == "high" else c.l
+        same = st.last_swing_kind == kind
+        intermediate = self.s.get("skip_intermediate_swings", True) and same
+        small, need = False, 0.0
+        if not same and st.last_swing_price is not None and self.s.get("range_filter_enabled", True):
+            need = float(self.s.get("min_swing_atr", 1.5) or 0) * self._atr(st)
+            small = need > 0 and abs(price - st.last_swing_price) < need
+        if same:
+            # same side again: the leg extends if this swing is more extreme
+            if st.last_swing_price is None or (price > st.last_swing_price if kind == "high" else price < st.last_swing_price):
+                st.last_swing_price = price
+        elif not small:
+            st.last_swing_kind, st.last_swing_price = kind, price
         if kind == "high":
             top, bottom = c.h, max(c.o, c.c)
-            price = c.h
         else:
             top, bottom = min(c.o, c.c), c.l
-            price = c.l
         wick = round(top - bottom, 4)
         max_wick = tier_value(self.s["wick_tiers"], price, "max_wick")
         ok = (not self.s.get("use_wick_filter", True)) or (
@@ -416,6 +448,8 @@ class Engine:
         reason = None
         if intermediate:
             ok, reason = False, "intermediate"
+        elif small:
+            ok, reason = False, f"range-bound (leg {abs(price - st.last_swing_price):.2f} < {need:.2f})"
         elif not ok:
             reason = "wick"
         elif self.s.get("require_level_touch", True) and not hits:
@@ -593,6 +627,15 @@ class Engine:
             qty = max(1, int(float(s["risk_usd"]) // risk))
         else:
             qty = int(s["fixed_qty"])
+        # afternoon: smaller positions after a set time (e.g. 12:30 -> 50% of the size)
+        if s.get("half_size_enabled", False) and ny_minutes(ts) >= _hm(s.get("half_size_after", "12:30")):
+            pct = max(1.0, min(100.0, float(s.get("half_size_pct", 50) or 50)))
+            qty = math.floor(qty * pct / 100 + 1e-9)
+            if qty < 1:
+                b.status, b.end_t = "skipped", ts
+                self._log(st.symbol, ts, "SKIP", f"Afternoon size {pct:g}% is below one share", replay)
+                self._ev("box", b.as_dict(), replay)
+                return
         tr = Trade(id=f"{self.mode}-{b.id}", mode=self.mode, symbol=st.symbol, side=side,
                    box_id=b.id, box_top=b.top, box_bottom=b.bottom, entry_t=ts,
                    entry=round(entry, 4), sl=sl, tp=tp, qty=qty,
@@ -724,7 +767,70 @@ class Engine:
                   replay, side=p.side, reason=reason, pnl=p.pnl)
 
     # ------------------------------------------------------- daily limits
-    LOCK_TEXT = {"DAYLOSS": "daily loss limit hit", "DAYPROFIT": "daily profit target hit"}
+    LOCK_TEXT = {"DAYLOSS": "daily loss limit hit", "DAYPROFIT": "daily profit target hit",
+                 "STOPPED": "stopped for the day by the user"}
+
+    # ------------------------------------------------------- user controls
+    def add_control(self, kind: str, symbol: str = "*", t: Optional[int] = None) -> dict:
+        """KILL = close every open position now; STOP / RESUME = no new trades for the rest of
+        the day / allow them again; MANUAL = close one symbol. Applied at once and kept, so a
+        replay of the day (after a restart) repeats it at the same moment."""
+        with self.lock:
+            ev = {"t": int(t or max(self.last_ts, 0) or time.time()), "kind": kind, "symbol": symbol}
+            self.controls.append(ev)
+            self._run_controls(ev["t"] + 1, False)
+            return ev
+
+    def load_controls(self, evs: list[dict]):
+        with self.lock:
+            self.controls = sorted(evs, key=lambda e: e["t"])
+            self._ctl_done = 0
+
+    def _run_controls(self, ts: int, replay: bool):
+        while self._ctl_done < len(self.controls) and self.controls[self._ctl_done]["t"] < ts:
+            ev = self.controls[self._ctl_done]
+            self._ctl_done += 1
+            day, t = ny_date(ev["t"]), ev["t"]
+            if ev["kind"] in ("KILL", "MANUAL"):
+                n = 0
+                for st in self.symbols.values():
+                    if st.position is not None and st.last is not None and ev["symbol"] in ("*", st.symbol):
+                        self._exit(st, max(t, st.last_t), st.last, "KILL" if ev["kind"] == "KILL" else "MANUAL", replay)
+                        n += 1
+                if ev["kind"] == "KILL":
+                    self._log("ALL", t, "LOCK", f"KILL SWITCH: {n} open position(s) closed at the market", replay,
+                              reason="KILL")
+            elif ev["kind"] == "STOP":
+                if day not in self.day_lock:
+                    self.day_lock[day] = "STOPPED"
+                    self._log("ALL", t, "LOCK", f"Screener stopped for {day}: no new trades until tomorrow "
+                              "(open positions keep their stop / target)", replay, reason="STOPPED")
+                self._ev("daylock", self.day_status(day), replay)
+            elif ev["kind"] == "RESUME":
+                if self.day_lock.get(day) == "STOPPED":
+                    del self.day_lock[day]
+                    self._log("ALL", t, "LOCK", f"Screener resumed for {day}: new trades allowed again", replay,
+                              reason="RESUME")
+                self._ev("daylock", self.day_status(day), replay)
+
+    def _partial_close(self, st: SymbolState, ts: int, pct: float, reason: str, replay: bool) -> int:
+        """Book pct% of the shares still open at the last price (whole shares; <1 share -> all)."""
+        p = st.position
+        left = p.qty_open if (p.qty_open or p.stage) else p.qty
+        n = left if pct >= 100 else math.floor(left * pct / 100 + 1e-9)
+        if n < 1 or n >= left:
+            self._exit(st, ts, st.last, reason, replay)
+            return left
+        sign = 1 if p.side == "LONG" else -1
+        self._book(ts, (st.last - p.entry) * sign * n)
+        p.realized = round(p.realized + (st.last - p.entry) * sign * n, 2)
+        p.qty_open = left - n
+        tag = f"{datetime.fromtimestamp(ts, NY):%H:%M} @ {st.last:.2f} x {n} ({reason})"
+        p.fills = f"{p.fills}; {tag}" if p.fills else tag
+        if self.store:
+            self.store.upsert_trade(p)
+        self._ev("trade_update", p.as_dict(), replay)
+        return n
 
     def _book(self, ts: int, amount: float):
         d = ny_date(ts)
@@ -743,12 +849,24 @@ class Engine:
     def _check_day_limits(self, ts: int, replay: bool):
         s = self.s
         loss_on, prof_on = s.get("daily_loss_enabled", False), s.get("daily_profit_enabled", False)
-        if not (loss_on or prof_on):
+        tier_on = s.get("profit_tier_enabled", False)
+        if not (loss_on or prof_on or tier_on):
             return
         day = ny_date(ts)
-        if day in self.day_lock:
+        if self.day_lock.get(day, "STOPPED") != "STOPPED":   # a stopped day still honours the limits
             return
         pnl = self.day_pnl(day)
+        tier = abs(float(s.get("profit_tier_usd", 2000) or 0))
+        if tier_on and tier and pnl >= tier and not self.day_tier.get(day):
+            # first profit level: book part of every open position, keep trading
+            self.day_tier[day] = True
+            pct = max(1.0, min(100.0, float(s.get("profit_tier_pct", 80) or 80)))
+            n = sum(1 for st in self.symbols.values()
+                    if st.position is not None and st.last is not None
+                    and self._partial_close(st, ts, pct, "DAYTIER", replay) is not None)
+            self._log("ALL", ts, "LOCK", f"Day P&L ${pnl:+,.2f} reached ${tier:,.0f}: booked {pct:g}% of "
+                      f"{n} open position(s)", replay, reason="DAYTIER", pnl=round(pnl, 2))
+            pnl = self.day_pnl(day)
         loss = abs(float(s.get("daily_loss_usd", 500) or 0))
         prof = abs(float(s.get("daily_profit_usd", 3000) or 0))
         if loss_on and loss and pnl <= -loss:
@@ -774,17 +892,54 @@ class Engine:
         with self.lock:
             day = day or self.cur_day
             s = self.s
-            return {"day": day, "pnl": round(self.day_pnl(day), 2) if day else 0.0,
+            b = self.day_breakdown(day) if day else {}
+            return {"day": day, "pnl": round(self.day_pnl(day), 2) if day else 0.0, **b,
                     "locked": self.day_lock.get(day) if day else None,
+                    "tier_on": bool(s.get("profit_tier_enabled", False)), "tier": float(s.get("profit_tier_usd", 2000) or 0),
+                    "tier_pct": float(s.get("profit_tier_pct", 80) or 0), "tier_done": bool(self.day_tier.get(day)),
                     "loss_on": bool(s.get("daily_loss_enabled", False)), "loss": float(s.get("daily_loss_usd", 500) or 0),
                     "profit_on": bool(s.get("daily_profit_enabled", False)), "profit": float(s.get("daily_profit_usd", 3000) or 0)}
+
+    def day_breakdown(self, day: str) -> dict:
+        """Today's numbers for the top bar.
+        booked = closed trades + shares already sold from still-open trades (wins / losses apart)
+        open   = P&L of the shares still held at the last price (winning / losing positions apart)"""
+        bw = bl = ow = ol = 0.0
+        wins = losses = n_open = 0
+        for st in self.symbols.values():
+            for t in st.trades:
+                if t.trade_date != day:
+                    continue
+                if t.status == "CLOSED":
+                    v = t.pnl or 0.0
+                    if v > 0:
+                        bw += v; wins += 1
+                    else:
+                        bl += v; losses += 1
+                elif t.realized:
+                    bw, bl = (bw + t.realized, bl) if t.realized > 0 else (bw, bl + t.realized)
+            p = st.position
+            if p is not None and st.last is not None:
+                n_open += 1
+                q = p.qty_open if (p.qty_open or p.stage) else p.qty
+                v = (st.last - p.entry) * (1 if p.side == "LONG" else -1) * q
+                if v >= 0:
+                    ow += v
+                else:
+                    ol += v
+        r = lambda x: round(x, 2)
+        n = wins + losses
+        return {"booked_win": r(bw), "booked_loss": r(bl), "booked": r(bw + bl),
+                "open_win": r(ow), "open_loss": r(ol), "open": r(ow + ol), "net": r(bw + bl + ow + ol),
+                "n_open": n_open, "n_closed": n, "wins": wins, "losses": losses,
+                "win_rate": round(wins / n * 100, 1) if n else None}
 
     def manual_close(self, sym: str) -> bool:
         with self.lock:
             st = self.symbols.get(sym)
             if not st or not st.position or st.last is None:
                 return False
-            self._exit(st, st.last_t, st.last, "MANUAL", False)
+            self.add_control("MANUAL", sym, max(st.last_t, self.last_ts))
             return True
 
     def _log(self, sym, ts, kind, msg, replay, **extra):

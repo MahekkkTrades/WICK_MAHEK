@@ -147,7 +147,9 @@ const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v
 const tf = () => (S.cfg?.strategy?.timeframe_min || 5) * 60;
 
 /* ------------------------------------------------------------ chart */
-let chart, candle, volS, ema9S, ema21S, eqChart, eqSeries;
+let chart, candle, volS, ema9S, ema21S, eqChart, eqSeries, eqBars;
+const eqColors = () => { const up = css('--up'), dn = css('--down');
+  return { topLineColor: up, topFillColor1: hexA(up, .32), topFillColor2: hexA(up, .04), bottomLineColor: dn, bottomFillColor1: hexA(dn, .04), bottomFillColor2: hexA(dn, .32) }; };
 const overlay = $('#overlay'), octx = overlay.getContext('2d');
 const underlay = $('#underlay'), uctx = underlay.getContext('2d');
 const nyMinCache = new Map();
@@ -190,13 +192,12 @@ function buildChart() {
       tickMarkFormatter: (t, type) => type < 3 ? eqDay.format(new Date(t * 1000)) : tET(t) },   // dates at day changes, else ET time
     localization: { timeFormatter: (t) => eqFull(t) },
     rightPriceScale: { borderVisible: false }, crosshair: { mode: LightweightCharts.CrosshairMode.Normal } });
-  eqSeries = eqChart.addAreaSeries({ lineColor: css('--accent'), topColor: css('--accent') + '55', bottomColor: 'transparent', lineWidth: 2,
-    priceFormat: { type: 'custom', formatter: (v) => money(v) } });
-  eqChart.subscribeCrosshairMove((p) => {
-    const pt = p && p.time != null ? S.eqPts.get(p.time) : null;
-    $('#eqInfo').innerHTML = pt ? `${eqFull(pt.time)} · <b>${pt.symbol}</b> ${pt.side} ${pt.reason || ''} <span class="${pt.pnl >= 0 ? 'pos' : 'neg'}">${pt.pnl >= 0 ? '+' : ''}${money(pt.pnl)}</span> · equity <b class="${pt.value >= 0 ? 'pos' : 'neg'}">${money(pt.value)}</b>`
-      : (S.eqLast ? `Last: ${eqFull(S.eqLast.time)} · equity <b class="${S.eqLast.value >= 0 ? 'pos' : 'neg'}">${money(S.eqLast.value)}</b>` : 'Hover the curve to see when each profit / loss was made');
-  });
+  // equity: green above $0, red below; bars: daily / per-trade P&L
+  eqSeries = eqChart.addBaselineSeries({ baseValue: { type: 'price', price: 0 }, lineWidth: 2, ...eqColors(),
+    priceFormat: { type: 'custom', formatter: (v) => money(v), minMove: 0.01 } });
+  eqBars = eqChart.addHistogramSeries({ visible: false, priceFormat: { type: 'custom', formatter: (v) => money(v), minMove: 0.01 }, base: 0 });
+  eqSeries.createPriceLine({ price: 0, color: css('--muted'), lineWidth: 1, lineStyle: 2, axisLabelVisible: false, title: '' });
+  eqChart.subscribeCrosshairMove(eqHover);
   requestAnimationFrame(drawLoop);
 }
 function restyleCharts() {
@@ -204,7 +205,7 @@ function restyleCharts() {
   chart.applyOptions(chartTheme()); eqChart.applyOptions(chartTheme());
   candle.applyOptions({ upColor: css('--up'), downColor: css('--down'), wickUpColor: css('--up'), wickDownColor: css('--down') });
   ema9S.applyOptions({ color: css('--accent2') }); ema21S.applyOptions({ color: css('--accent') });
-  eqSeries.applyOptions({ lineColor: css('--accent'), topColor: css('--accent') + '55' });
+  eqSeries.applyOptions(eqColors()); if (S.rep) drawEq();
   setVolume();
 }
 
@@ -336,7 +337,9 @@ function swingLines() {
   return lines;
 }
 function drawSwingLines(plotW) {
+  const inv = $('#optInvalid').checked;
   for (const s of swingLines()) {
+    if (!s.boxed && !inv) continue;
     const x1 = xOf(s.t), x2 = s.end ? xOf(s.end) : plotW, y = candle.priceToCoordinate(s.price);
     if (x1 == null || x2 == null || y == null) continue;
     octx.strokeStyle = s.kind === 'high' ? (s.boxed ? '#ef4444' : 'rgba(239,68,68,.45)') : (s.boxed ? '#22d3ee' : 'rgba(34,211,238,.45)');
@@ -358,7 +361,8 @@ function drawLoop() {
   octx.save(); octx.beginPath(); octx.rect(0, 0, plotW, H); octx.clip();
   const up = css('--up'), dn = css('--down'), mut = css('--muted');
   const lastT = S.bars[S.bars.length - 1].time + tf();
-  const showFaded = $('#optFaded').checked;
+  const curOnly = $('#optCurrent').checked;
+  const showFaded = $('#optFaded').checked && !curOnly;
   if ($('#optLines').checked) drawSwingLines(plotW);
   const boxes = [...S.hBoxes, ...S.boxes];
   for (const b of boxes) {
@@ -366,6 +370,7 @@ function drawLoop() {
     const used = b.status === 'triggered';
     if (!live && !used && !showFaded) continue;
     const tr = used ? S.trades.find(t => t.box_id === b.id) : null;
+    if (curOnly && used && (!tr || tr.exit_t)) continue;    // earlier trades' boxes hidden
     const x1 = xOf(b.t), x2 = live || (tr && !tr.exit_t) ? plotW : xOf((tr && tr.exit_t) || b.end_t || lastT);
     const y1 = candle.priceToCoordinate(b.top), y2 = candle.priceToCoordinate(b.bottom);
     if (x1 == null || x2 == null || y1 == null || y2 == null) continue;
@@ -395,7 +400,7 @@ function drawLoop() {
       octx.fillStyle = bg; octx.beginPath(); octx.roundRect ? octx.roundRect(x, y - 9, w, 18, 5) : octx.rect(x, y - 9, w, 18); octx.fill();
       octx.fillStyle = fg; octx.fillText(txt, x + 6, y + 4); return w;
     };
-    for (const t of S.trades) {
+    for (const t of (curOnly ? S.trades.filter(x => !x.exit_t) : S.trades)) {
       const x1 = xOf(t.entry_t), x2 = t.exit_t ? xOf(t.exit_t) : plotW;
       const ye = candle.priceToCoordinate(t.entry), ys = candle.priceToCoordinate(t.sl), yt = candle.priceToCoordinate(t.tp);
       if (x1 == null || x2 == null || ye == null || ys == null || yt == null) continue;
@@ -417,7 +422,8 @@ function drawLoop() {
       octx.lineWidth = 1;
       // labels
       const tpY = t.side === 'LONG' ? yt + 12 : yt - 12, slY = t.side === 'LONG' ? ys - 12 : ys + 12;
-      pill(`TP ${fmt(t.tp)}  +${money(rew$)}  (${t.rr}R)`, x1 + 4, tpY, hexA(up, 0.95));
+      const steps = [...(t.fills || '').matchAll(/\(([\d.]+)R\)/g)].map(m => m[1] + 'R ✓');
+      pill(`TP ${fmt(t.tp)}  +${money(rew$)}  (${t.rr}R)` + (steps.length ? `   hit: ${steps.join('  ')}` : ''), x1 + 4, tpY, hexA(up, 0.95));
       pill(t.stage ? `SL ${fmt(t.sl)}  ${t.sl_r > 0 ? 'trail ' + t.sl_r + 'R' : 'breakeven'}` : `SL ${fmt(t.sl)}  -${money(risk$)}`, x1 + 4, slY, hexA(dn, 0.95));
       const res = t.exit_t ? `  →  ${t.reason} ${t.pnl >= 0 ? '+' : ''}${money(t.pnl)}` : '  →  OPEN';
       pill(`${t.side} ${t.qty} @ ${fmt(t.entry)}${res}`, x1 + 4, t.side === 'LONG' ? ye + 13 : ye - 13, 'rgba(15,23,42,.92)', t.exit_t ? (t.pnl >= 0 ? up : dn) : '#fff');
@@ -450,6 +456,7 @@ async function loadChart(sym) {
 /* ------------------------------------------------------------ watchlist */
 function renderWatch() {
   const list = $('#watchList');
+  S.universe = [...new Set(S.universe)].sort();          // always A-Z
   $('#wCount').textContent = S.universe.length;
   list.innerHTML = S.universe.map(sym => {
     const w = S.watch[sym] || {};
@@ -467,13 +474,20 @@ $('#watchList').addEventListener('click', async (e) => {
 });
 $('#addForm').addEventListener('submit', async (e) => {
   e.preventDefault();
-  const add = $('#addInput').value.split(/[\s,;]+/).map(s => s.trim().toUpperCase()).filter(Boolean);
+  const add = [...new Set($('#addInput').value.split(/[\s,;]+/).map(s => s.trim().toUpperCase()).filter(Boolean))];
   if (!add.length) return; $('#addInput').value = '';
-  await setUniverse([...S.universe, ...add]);
+  const dup = add.filter(x => S.universe.includes(x)), fresh = add.filter(x => !S.universe.includes(x));
+  if (fresh.length) await setUniverse([...S.universe, ...fresh]);
+  if (dup.length) {
+    toast('Already in the universe', dup.join(', ') + (dup.length > 1 ? ' are' : ' is') + ' already there');
+    dup.forEach((x, i) => { const row = document.querySelector(`.w-row[data-sym="${x}"]`); if (!row) return;
+      if (!i) row.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      row.classList.remove('dup-flash'); void row.offsetWidth; row.classList.add('dup-flash'); });
+  }
 });
 async function setUniverse(list) {
   const r = await post('/api/universe', { symbols: list });
-  S.universe = r.universe; renderWatch();
+  S.universe = [...r.universe].sort(); renderWatch();
   if (!S.universe.includes(S.sel) && S.universe.length) loadChart(S.universe[0]);
 }
 function updateWatch(snap) {
@@ -520,6 +534,19 @@ function speak(text) {
   const u = new SpeechSynthesisUtterance(text); u.rate = 1.02; u.pitch = 1; u.volume = 1;
   speechSynthesis.speak(u);
 }
+$('#killBtn').onclick = async () => {
+  const n = S.dayStat?.n_open ?? Object.values(S.watch).filter(w => w.position).length;
+  if (!n) { toast('KILL SWITCH', 'No open positions to close'); return; }
+  if (!confirm(`KILL SWITCH: close ALL ${n} open position(s) now at the market?`)) return;
+  const r = await post('/api/kill', {}); if (r.day) setDay(r.day);
+  toast('⛔ KILL SWITCH', `${n} open position(s) closed`, 'SHORT'); loadTradesSoon();
+};
+$('#stopBtn').onclick = async () => {
+  const stopped = S.dayStat?.locked === 'STOPPED';
+  if (!stopped && !confirm('Stop the screener for today? No new trades will be taken until tomorrow. Open positions keep their stop and target (use KILL SWITCH to exit them).')) return;
+  const r = await post('/api/stopday', { stop: !stopped }); if (r.day) setDay(r.day);
+  toast(stopped ? '▶ Resumed' : '⏸ Stopped for today', stopped ? 'New trades allowed again' : 'No new trades until tomorrow');
+};
 function setSoundBtn() { const b = $('#soundBtn'); b.textContent = S.sound ? '🔊 Sound on' : '🔇 Sound off'; b.classList.toggle('on', S.sound); }
 $('#soundBtn').onclick = () => { S.sound = !S.sound; localStorage.setItem('edge.sound', S.sound ? '1' : '0'); setSoundBtn(); if (S.sound) { beep(660, .1, 1); speak('Voice alerts enabled'); } };
 const say = (sym) => sym.split('').join(' ');
@@ -541,34 +568,16 @@ async function loadTrades() {
     <td class="${t.r_multiple > 0 ? 'pos' : t.r_multiple < 0 ? 'neg' : ''}">${t.status === 'CLOSED' ? (t.r_multiple >= 0 ? '+' : '') + fmt(t.r_multiple) + 'R' : ''}</td>
     <td>${t.status === 'OPEN' && t.mode === S.tradeMode ? `<button class="btn danger sm" onclick="closePos('${t.symbol}')">Close</button>` : ''}</td></tr>`).join('')
     || '<tr><td colspan="14" class="muted" style="text-align:center;padding:20px">No paper trades in this book yet.</td></tr>';
-  S.bookRows = rows; setKpis();
+  S.bookRows = rows;
 }
-/* top KPI strip. The running book shows TODAY only, so it adds up with the Today pill:
-   Booked today (closed trades + shares already sold from open trades) + open P&L = Today.
-   Other books (backtest / sim history) show the whole book. Totals per day: Reports tab. */
-function setKpis() {
-  const all = S.bookRows || [], running = S.mode === S.tradeMode && S.today;
-  const rows = running ? all.filter(t => t.trade_date === S.today) : all;
-  const cl = rows.filter(t => t.status === 'CLOSED'), op = rows.filter(t => t.status !== 'CLOSED');
-  const gw = cl.filter(t => t.pnl > 0).reduce((a, t) => a + t.pnl, 0), gl = cl.filter(t => t.pnl <= 0).reduce((a, t) => a + t.pnl, 0);
-  const part = op.reduce((a, t) => a + (+t.realized || 0), 0);
-  const nW = cl.filter(t => t.pnl > 0).length, nL = cl.length - nW, booked = gw + gl + part;
-  const w = running ? 'today' : 'book';
-  $('#lBooked').textContent = running ? 'Booked today' : 'Net P&L (book)';
-  $('#lGross').textContent = `Closed ${w} W / L`;
-  $('#lWin').textContent = `Win rate ${w}`;
-  $('#lTrades').textContent = `Trades ${w}`;
-  $('#kToday').textContent = money(booked); $('#kToday').className = booked > 0 ? 'pos' : booked < 0 ? 'neg' : '';
-  $('#kpBooked').title = running
-    ? `Closed trades today ${money(gw + gl)} + shares already sold from open trades ${money(part)}.
-Today (right) = this + the open positions' P&L.`
-    : `All ${S.mode} trades: closed ${money(gw + gl)}` + (part ? ` + partly booked open trades ${money(part)}` : '');
-  $('#kWin').textContent = cl.length ? `${Math.round(nW / cl.length * 100)}% (${nW}W/${nL}L)` : '—';
-  $('#kGross').innerHTML = `<span class="pos">${money(gw)}</span> / <span class="neg">${money(gl)}</span>`;
-  $('#kTrades').textContent = `${cl.length} closed` + (op.length ? ` +${op.length} open` : '');
-}
+const repQs = () => `mode=${S.mode}` + (S.repDay ? `&start=${S.repDay}&end=${S.repDay}` : '');
 async function loadReport() {
-  const r = await api(`/api/report?mode=${S.mode}`);
+  const all = S.repDay ? await api(`/api/report?mode=${S.mode}`) : null;
+  const r = await api(`/api/report?${repQs()}`);
+  const days = ((all || r).daily || []).map(x => x.period).sort().reverse();
+  const sel = $('#repDay'), keep = S.repDay;
+  sel.innerHTML = '<option value="">All days</option>' + days.map(d => `<option value="${d}">${d}</option>`).join('');
+  sel.value = days.includes(keep) ? keep : ''; S.repDay = sel.value;
   const s = r.summary;
   const k = [['Net P&L', money(s.net_pnl), s.net_pnl], ['Win rate', s.win_rate + '%'], ['Gross profit', money(s.gross_win), 1], ['Gross loss', money(-s.gross_loss), -1], ['Wins / Losses', `${s.wins} / ${s.losses}`],
     ['Profit factor', s.profit_factor ?? '—'], ['Avg R', fmt(s.avg_r)], ['Max DD', money(s.max_drawdown)], ['TP / Trail / SL / EOD', `${s.tp}/${s.trail ?? 0}/${s.sl}/${s.eod}`], ['Trades', s.trades]];
@@ -579,19 +588,72 @@ async function loadReport() {
     (rows.map(x => `<tr><td>${x[first]}</td><td>${x.trades}</td><td>${x.win_rate}%</td><td>${x.wins}/${x.losses}</td>
       <td class="${x.net_pnl > 0 ? 'pos' : x.net_pnl < 0 ? 'neg' : ''}">${money(x.net_pnl)}</td><td>${x.profit_factor ?? '—'}</td><td>${fmt(x.avg_r)}</td><td>${money(x.max_drawdown)}</td></tr>`).join('')
       || '<tr><td colspan="8" class="muted">No closed trades yet</td></tr>') + '</tbody>';
-  // several exits in the same second are nudged 1 s apart (chart needs unique times); tooltip keeps the real time
-  const eq = []; let lastT = 0; S.eqPts = new Map();
-  for (const p of r.equity) { const t = p.time <= lastT ? lastT + 1 : p.time; eq.push({ time: t, value: p.value }); S.eqPts.set(t, p); lastT = t; }
-  S.eqLast = r.equity[r.equity.length - 1] || null;
-  eqSeries.setData(eq); eqChart.timeScale().fitContent();
-  $('#eqInfo').innerHTML = S.eqLast ? `${eqFull(r.equity[0].time)} → ${eqFull(S.eqLast.time)} · equity <b class="${S.eqLast.value >= 0 ? 'pos' : 'neg'}">${money(S.eqLast.value)}</b>` : 'No closed trades yet';
+  S.rep = r; drawEq();
 }
+/* ---------------- report chart: equity curve / daily P&L / each trade */
+const nyClose = (d) => Math.floor(Date.parse(d + 'T16:00:00-05:00') / 1000);   // one point per day
+function drawEq() {
+  const r = S.rep; if (!r) return;
+  const v = S.eqView || 'equity', pts = r.equity || [];
+  S.eqPts = new Map();
+  let data = [];
+  if (v === 'daily') {
+    data = [...(r.daily || [])].sort((a, b) => a.period < b.period ? -1 : 1).map(x => {
+      const t = nyClose(x.period); S.eqPts.set(t, { day: x });
+      return { time: t, value: x.net_pnl, color: x.net_pnl >= 0 ? css('--up') : css('--down') };
+    });
+  } else {
+    let lastT = 0;   // several exits in the same second are nudged 1 s apart (the chart needs unique times)
+    for (const p of pts) {
+      const t = p.time <= lastT ? lastT + 1 : p.time; lastT = t; S.eqPts.set(t, p);
+      data.push(v === 'trades' ? { time: t, value: p.pnl, color: p.pnl >= 0 ? css('--up') : css('--down') } : { time: t, value: p.value });
+    }
+    if (v === 'equity' && data.length) { const t0 = data[0].time - 60; data.unshift({ time: t0, value: 0 }); S.eqPts.set(t0, { start: true }); }
+  }
+  const bars = v !== 'equity';
+  eqSeries.applyOptions({ visible: !bars }); eqBars.applyOptions({ visible: bars });
+  (bars ? eqBars : eqSeries).setData(data); (bars ? eqSeries : eqBars).setData([]);
+  eqChart.applyOptions({ timeScale: { timeVisible: v !== 'daily' } });
+  eqChart.timeScale().fitContent();
+  const s = r.summary, days = [...(r.daily || [])];
+  const best = days.reduce((a, x) => (!a || x.net_pnl > a.net_pnl ? x : a), null);
+  const worst = days.reduce((a, x) => (!a || x.net_pnl < a.net_pnl ? x : a), null);
+  const c = (x) => x > 0 ? 'pos' : x < 0 ? 'neg' : '';
+  $('#eqSum').innerHTML = pts.length ? `Net <b class="${c(s.net_pnl)}">${money(s.net_pnl)}</b> · ${s.trades} trades · max drawdown <b class="neg">${money(-s.max_drawdown)}</b>`
+    + (days.length > 1 ? ` · best day <b class="pos">${best.period.slice(5)} ${money(best.net_pnl)}</b> · worst <b class="${c(worst.net_pnl)}">${worst.period.slice(5)} ${money(worst.net_pnl)}</b>` : '') : '';
+  $('#eqInfo').textContent = pts.length ? `${eqFull(pts[0].time)} → ${eqFull(pts[pts.length - 1].time)} · hover for details · scroll to zoom · drag to move`
+    : 'No closed trades in this book yet';
+  $('#eqTip').classList.add('hidden');
+}
+function eqHover(p) {
+  const tip = $('#eqTip');
+  const pt = p && p.time != null && p.point ? S.eqPts.get(p.time) : null;
+  if (!pt || pt.start) { tip.classList.add('hidden'); return; }
+  const c = (x) => x > 0 ? 'pos' : x < 0 ? 'neg' : '';
+  if (pt.day) {
+    const x = pt.day;
+    tip.innerHTML = `<b>${eqDay.format(new Date(nyClose(x.period) * 1000))}, ${x.period.slice(0, 4)}</b><br>Net <b class="${c(x.net_pnl)}">${money(x.net_pnl)}</b><br>${x.trades} trades · ${x.wins}W / ${x.losses}L · win ${x.win_rate}%<br>Max drawdown ${money(-x.max_drawdown)}`;
+  } else {
+    tip.innerHTML = `<b>${eqFull(pt.time)}</b><br>${pt.symbol} ${pt.side} · ${pt.reason || ''}<br>Trade <b class="${c(pt.pnl)}">${pt.pnl >= 0 ? '+' : ''}${money(pt.pnl)}</b><br>Equity <b class="${c(pt.value)}">${money(pt.value)}</b>`;
+  }
+  tip.classList.remove('hidden');
+  const W = $('#eqChart').clientWidth, tw = tip.offsetWidth;
+  tip.style.left = Math.min(Math.max(4, p.point.x + 14), W - tw - 60) + 'px';
+  tip.style.top = Math.max(4, Math.min(p.point.y - 30, $('#eqChart').clientHeight - tip.offsetHeight - 4)) + 'px';
+}
+$$('#eqView button').forEach(b => b.onclick = () => { $$('#eqView button').forEach(x => x.classList.toggle('active', x === b)); S.eqView = b.dataset.v; drawEq(); });
+$('#eqFit').onclick = () => eqChart.timeScale().fitContent();
 const loadTradesSoon = coalesce(() => loadTrades(), 400);
 const loadReportSoon = coalesce(() => { if (!$('#tab-reports').classList.contains('hidden')) loadReport(); }, 1500);
 const setMarkersSoon = coalesce(() => setMarkers(), 100);
 $$('#periodSeg button').forEach(b => b.onclick = () => { $$('#periodSeg button').forEach(x => x.classList.remove('active')); b.classList.add('active'); S.period = b.dataset.p; loadReport(); });
-$('#modeSel').onchange = () => { S.mode = $('#modeSel').value; loadTrades(); loadReport(); };
-$('#dlHtml').onclick = () => window.open(`/api/report.html?mode=${S.mode}`);
+$('#modeSel').onchange = () => { S.mode = $('#modeSel').value; S.repDay = ''; loadTrades(); loadReport(); };
+$('#dlHtml').onclick = () => window.open(`/api/report.html?${repQs()}`);
+$('#repDay').onchange = () => { S.repDay = $('#repDay').value; loadReport(); };
+$('#repTable').addEventListener('click', (e) => {     // click a day in the Daily table -> that day's report
+  const tr = e.target.closest('tr'); if (S.period !== 'daily' || !tr || !tr.cells[0]) return;
+  const d = tr.cells[0].textContent.trim(); if (/^\d{4}-\d{2}-\d{2}$/.test(d)) { S.repDay = S.repDay === d ? '' : d; loadReport(); }
+});
 const dlTradesCsv = () => { const a = document.createElement('a'); a.href = `/api/trades.csv?mode=${encodeURIComponent(S.mode)}`; a.download = ''; document.body.appendChild(a); a.click(); a.remove(); };
 $('#dlCsv').onclick = dlTradesCsv;
 $('#dlTradesCsv').onclick = dlTradesCsv;
@@ -623,7 +685,9 @@ function btStatus(st) {
 const FIELDS = ['timeframe_min', 'swing_left', 'swing_right', 'entry_mode', 'swing_reset_daily', 'skip_intermediate_swings', 'use_wick_filter', 'sl_from', 'trade_premarket', 'entry_window_bars', 'min_wick', 'rth_only', 'rr', 'sizing_mode', 'buying_power_usd', 'risk_usd', 'fixed_qty',
   'one_trade_per_symbol', 'session_start', 'session_end', 'entry_cutoff', 'flatten_time',
   'require_level_touch', 'premarket_start', 'scale_out_enabled', 'scale_first_r', 'scale_step_r', 'scale_book_pcts',
-  'daily_loss_enabled', 'daily_loss_usd', 'daily_profit_enabled', 'daily_profit_usd'];
+  'daily_loss_enabled', 'daily_loss_usd', 'daily_profit_enabled', 'daily_profit_usd',
+  'profit_tier_enabled', 'profit_tier_usd', 'profit_tier_pct', 'half_size_enabled', 'half_size_after', 'half_size_pct',
+  'range_filter_enabled', 'min_swing_atr'];
 function tierTable(id, key, valKey, label) {
   const tiers = S.cfg.strategy[key];
   $(id).innerHTML = `<tr><th>From $</th><th>To $</th><th>${label}</th><th></th></tr>` + tiers.map((t, i) =>
@@ -635,16 +699,30 @@ function tierTable(id, key, valKey, label) {
 /* today's P&L vs the daily limits (top bar) */
 function setDay(d) {
   if (!d || !d.day) return;
-  if (S.today !== d.day) { S.today = d.day; setKpis(); }
+  S.today = d.day; S.dayStat = d;
   const el = $('#kDay'), pill = $('#dayPill'), lim = [];
   const usd = (v) => '$' + Math.round(v).toLocaleString();
+  const cls = (v) => v > 0 ? 'pos' : v < 0 ? 'neg' : '';
+  const put = (id, v) => { const e = $(id); e.textContent = money(v || 0); e.className = cls(v); };
   if (d.loss_on) lim.push('-' + usd(d.loss));
+  if (d.tier_on) lim.push(`+${usd(d.tier)}→${d.tier_pct}%${d.tier_done ? '✓' : ''}`);
   if (d.profit_on) lim.push('+' + usd(d.profit));
-  el.textContent = d.locked ? `🔒 ${money(d.pnl)}` : money(d.pnl) + (lim.length ? `  / ${lim.join(' ')}` : '');
-  el.className = d.pnl > 0 ? 'pos' : d.pnl < 0 ? 'neg' : '';
+  // booked = wins - losses (closed trades + shares already sold); open = winning - losing positions; net = both
+  put('#kBooked', d.booked); put('#kOpenPl', d.open); put('#kDay', d.net ?? d.pnl);
+  $('#kBookedWL').innerHTML = `<span class="pos">+${money(d.booked_win || 0).replace('$', '$')}</span> <span class="neg">${money(d.booked_loss || 0)}</span>`;
+  $('#kOpenWL').innerHTML = `<span class="pos">+${money(d.open_win || 0)}</span> <span class="neg">${money(d.open_loss || 0)}</span>`;
+  const lockTxt = { DAYLOSS: 'loss limit', DAYPROFIT: 'profit target', STOPPED: 'stopped' }[d.locked];
+  $('#kLimits').textContent = d.locked ? `🔒 ${lockTxt}` : lim.join(' ');
+  $('#kOpen').textContent = d.n_open ?? 0;
+  $('#kTrades').innerHTML = `${d.n_closed ?? 0} <small><span class="pos">${d.wins ?? 0}W</span>/<span class="neg">${d.losses ?? 0}L</span></small>`;
+  $('#kWin').textContent = d.win_rate != null ? d.win_rate + '%' : '—';
   pill.classList.toggle('locked', !!d.locked);
-  pill.title = d.locked ? `Trading locked for ${d.day}: ${d.locked === 'DAYLOSS' ? 'daily loss limit' : 'daily profit target'} reached`
-                        : `Today's P&L (booked + open). Locks at ${lim.join(' / ') || 'no limit'}`;
+  $('#kpBooked').title = `Booked today: winning ${money(d.booked_win || 0)} + losing ${money(d.booked_loss || 0)} = ${money(d.booked || 0)}\n(closed trades + shares already sold from open trades)`;
+  $('#kpOpenPl').title = `Open positions now: in profit ${money(d.open_win || 0)} + in loss ${money(d.open_loss || 0)} = ${money(d.open || 0)}`;
+  pill.title = d.locked ? `Trading locked for ${d.day}: ${lockTxt}` : `Booked ${money(d.booked || 0)} + open ${money(d.open || 0)} = what today is worth if everything were closed now.\nLimits: ${lim.join(' / ') || 'none'}`;
+  const sb = $('#stopBtn'); const stopped = d.locked === 'STOPPED';
+  sb.textContent = stopped ? '▶ Resume' : '⏸ Stop today'; sb.classList.toggle('on', stopped);
+  sb.disabled = !!d.locked && !stopped;
 }
 /* live preview of the scale-out ladder, built from the inputs (not yet saved) */
 function scaleHint() {
@@ -662,11 +740,19 @@ function scaleHint() {
     '<br><span class="muted">Whole shares: the % is rounded down; when less than 1 share would be booked (e.g. 50% of 1 share), the remaining shares are booked completely.</span>';
 }
 ['#s_scale_out_enabled', '#s_scale_first_r', '#s_scale_step_r', '#s_scale_book_pcts'].forEach(id => $(id).addEventListener('input', scaleHint));
+/* afternoon size only matters if entries are still allowed after it starts */
+function halfWarn() {
+  const on = $('#s_half_size_enabled').checked, from = $('#s_half_size_after').value, cut = $('#s_entry_cutoff').value, w = $('#halfWarn');
+  const bad = on && from && cut && from >= cut;
+  w.classList.toggle('hidden', !bad);
+  if (bad) w.textContent = `⚠ No new entries after ${cut}, so a smaller size from ${from} never applies. Move "No new entries after" later (e.g. 15:30) or this time earlier.`;
+}
+['#s_half_size_enabled', '#s_half_size_after', '#s_entry_cutoff'].forEach(id => $(id).addEventListener('input', halfWarn));
 function renderSettings() {
   const s = S.cfg.strategy;
   for (const f of FIELDS) { const el = $('#s_' + f); if (!el) continue; if (el.type === 'checkbox') el.checked = !!s[f]; else el.value = s[f]; }
   updateSizingControls(s.sizing_mode || 'risk');
-  scaleHint();
+  scaleHint(); halfWarn();
   tierTable('#wickTiers', 'wick_tiers', 'max_wick', 'Max wick $');
   tierTable('#slTiers', 'sl_tiers', 'offset', 'SL offset $');
   $('#tfBadge').textContent = s.timeframe_min + 'm';
@@ -710,7 +796,9 @@ function setTheme(t) {
 }
 $('#themeSel').onchange = () => { setTheme($('#themeSel').value); post('/api/config', { ui: { theme: $('#themeSel').value } }); };
 ['#optEma', '#optVol'].forEach(id => $(id).onchange = () => { setEma(); setVolume(); });
-$('#optInvalid').onchange = setMarkers;
+$('#optInvalid').onchange = () => { swCache.key = ''; setMarkers(); };
+['optCurrent', 'optInvalid'].forEach(id => { const k = 'edge.' + id, v = localStorage.getItem(k);
+  if (v != null) $('#' + id).checked = v === '1'; $('#' + id).addEventListener('change', e => localStorage.setItem(k, e.target.checked ? '1' : '0')); });
 $('#optLive').onchange = () => { if (S.sel) loadChart(S.sel); };
 $('#fitBtn').onclick = () => chart.timeScale().fitContent();
 
@@ -759,8 +847,12 @@ function handle(msg) {
         toast(`${d.side} ${d.symbol}`, d.msg, d.side);
       }
       if (d.kind === 'LOCK') {
-        beep(260, .35, 2); speak(d.reason === 'DAYLOSS' ? 'Daily loss limit reached. Trading locked for today.' : 'Daily profit target reached. Trading locked for today.');
-        toast('🔒 Trading locked for today', d.msg, d.reason === 'DAYLOSS' ? 'SHORT' : 'LONG');
+        beep(260, .35, 2);
+        const say1 = { DAYLOSS: 'Daily loss limit reached. Trading locked for today.', DAYPROFIT: 'Daily profit target reached. Trading locked for today.',
+          DAYTIER: 'First profit level reached. Part of every position booked.', KILL: 'Kill switch. All positions closed.',
+          STOPPED: 'Screener stopped for today.', RESUME: 'Screener resumed.' }[d.reason];
+        if (say1) speak(say1);
+        toast({ DAYTIER: '💰 Profit level', KILL: '⛔ KILL SWITCH', STOPPED: '⏸ Stopped', RESUME: '▶ Resumed' }[d.reason] || '🔒 Trading locked for today', d.msg, d.reason === 'DAYLOSS' || d.reason === 'KILL' ? 'SHORT' : 'LONG');
       }
       if (d.kind === 'EXIT') {
         beep(d.pnl >= 0 ? 990 : 330, .18, 2);

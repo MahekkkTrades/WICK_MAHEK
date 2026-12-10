@@ -52,10 +52,23 @@ def load_cfg(store: Store | None = None) -> dict:
     s.setdefault("daily_loss_usd", 500)
     s.setdefault("daily_profit_enabled", True)
     s.setdefault("daily_profit_usd", 3000)
+    # first profit level: book part of every open position (e.g. $2000 -> 80%), keep trading
+    s.setdefault("profit_tier_enabled", True)
+    s.setdefault("profit_tier_usd", 2000)
+    s.setdefault("profit_tier_pct", 80)
+    # afternoon: smaller positions after a set time
+    s.setdefault("half_size_enabled", True)
+    s.setdefault("half_size_after", "12:30")
+    s.setdefault("half_size_pct", 50)
+    # range-bound swings: a swing must move at least k x the session's average 5m range from the previous one
+    s.setdefault("range_filter_enabled", True)
+    s.setdefault("min_swing_atr", 1.5)
+    cfg["universe"] = sorted(dict.fromkeys(x.strip().upper() for x in cfg.get("universe", []) if x.strip()))
     return cfg
 
 
 def save_cfg(cfg: dict):
+    cfg["universe"] = sorted(dict.fromkeys(x.strip().upper() for x in cfg.get("universe", []) if x.strip()))
     if hub.store.pg:
         hub.store.set_kv("config", json.dumps(cfg))
     try:
@@ -122,6 +135,8 @@ class Hub:
                 self.feed.stop()
             trade_mode = "live" if self.feed_mode in ("live", "yahoo") else "sim"
             self.engine = Engine(self.cfg, self.emit, store=self.store, mode=trade_mode)
+            if trade_mode == "live":      # kill switch / stop / manual closes of today, repeated on replay
+                self.engine.load_controls(self.controls_today(trade_mode))
             syms = self.cfg["universe"]
             if self.feed_mode == "live":
                 if not self.key:
@@ -200,6 +215,26 @@ class Hub:
                 out[str(row.symbol)] = (int(ts.timestamp()) + 60, float(row.close))   # bar close time
         return out
 
+    # ------------------------------------------------ user controls (kill / stop)
+    def _ctl_key(self, mode: str, day: str | None = None) -> str:
+        return f"controls:{mode}:{day or datetime.now(NY).strftime('%Y-%m-%d')}"
+
+    def controls_today(self, mode: str) -> list[dict]:
+        try:
+            return json.loads(self.store.get_kv(self._ctl_key(mode)) or "[]")
+        except Exception:
+            return []
+
+    def control(self, kind: str, symbol: str = "*") -> dict:
+        eng = self.engine
+        if not eng:
+            return {"ok": False, "msg": "Screener is not running"}
+        ev = eng.add_control(kind, symbol)
+        if eng.mode == "live":
+            evs = self.controls_today(eng.mode) + [ev]
+            self.store.set_kv(self._ctl_key(eng.mode), json.dumps(evs))
+        return {"ok": True, "event": ev, "day": eng.day_status()}
+
     def history(self, sym: str) -> dict:
         return (self.feed.history.get(sym) if self.feed else None) or {}
 
@@ -214,9 +249,14 @@ class Hub:
         trades = self.store.trades(mode=mode)
         if not trades:
             return
-        REPORT_DIR.mkdir(exist_ok=True)
-        (REPORT_DIR / f"report_{mode}_{d:%Y-%m-%d}.html").write_text(
-            reports.html_report(trades, mode, self.cfg), encoding="utf-8")
+        day = d.strftime("%Y-%m-%d")
+        html = reports.html_report([t for t in trades if t["trade_date"] == day] or trades, mode, self.cfg)
+        self.store.set_kv(f"report:{mode}:{day}", html)      # kept in the database (works on Render)
+        try:
+            REPORT_DIR.mkdir(exist_ok=True)
+            (REPORT_DIR / f"report_{mode}_{day}.html").write_text(html, encoding="utf-8")
+        except OSError:
+            pass
 
 
 hub = Hub()
@@ -338,7 +378,7 @@ def chart(sym: str):
 @app.post("/api/universe")
 def set_universe(payload: dict = Body(...)):
     syms = [s.strip().upper() for s in payload.get("symbols", []) if s.strip()]
-    syms = list(dict.fromkeys(syms))
+    syms = sorted(dict.fromkeys(syms))          # A-Z, no duplicates
     hub.cfg["universe"] = syms
     save_cfg(hub.cfg)
     if isinstance(hub.feed, SimFeed):
@@ -375,9 +415,26 @@ def set_feed(payload: dict = Body(...)):
     return {"ok": True, "mode": mode}
 
 
+@app.post("/api/kill")
+def kill_switch():
+    """Close every open position at the last price, right now."""
+    return hub.control("KILL")
+
+
+@app.post("/api/stopday")
+def stop_day(payload: dict = Body(default={})):
+    """stop=true: no new trades for the rest of today (open positions keep running).
+    stop=false: resume."""
+    return hub.control("STOP" if payload.get("stop", True) else "RESUME")
+
+
 @app.post("/api/close/{sym}")
 def close_pos(sym: str):
-    return {"ok": hub.engine.manual_close(sym.upper()) if hub.engine else False}
+    eng = hub.engine
+    st = eng.symbols.get(sym.upper()) if eng else None
+    if not st or not st.position:
+        return {"ok": False}
+    return hub.control("MANUAL", sym.upper())
 
 
 @app.get("/api/trades")
@@ -400,8 +457,6 @@ def report(mode: str = "live", start: str | None = None, end: str | None = None)
 def report_html(mode: str = "live", start: str | None = None, end: str | None = None):
     html = reports.html_report(hub.store.trades(mode, start, end), mode, hub.cfg)
     fn = f"edge_report_{mode}_{datetime.now():%Y%m%d_%H%M}.html"
-    REPORT_DIR.mkdir(exist_ok=True)
-    (REPORT_DIR / fn).write_text(html, encoding="utf-8")
     return HTMLResponse(html, headers={"Content-Disposition": f'attachment; filename="{fn}"'})
 
 

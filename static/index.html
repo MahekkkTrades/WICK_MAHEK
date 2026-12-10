@@ -21,16 +21,18 @@
   </div>
   <div class="status-pill" id="statusPill"><span class="dot"></span><span id="statusText">connecting…</span></div>
   <div class="kpi-strip">
-    <div class="kpi-mini" id="kpBooked"><label id="lBooked">Booked today</label><b id="kToday">$0.00</b></div>
-    <div class="kpi-mini" id="kpGross"><label id="lGross">Closed today W / L</label><b id="kGross">—</b></div>
-    <div class="kpi-mini" id="kpWin"><label id="lWin">Win rate today</label><b id="kWin">—</b></div>
-    <div class="kpi-mini" id="kpTrades"><label id="lTrades">Trades today</label><b id="kTrades">0</b></div>
-    <div class="kpi-mini"><label>Open</label><b id="kOpen">0</b></div>
-    <div class="kpi-mini day-pill" id="dayPill" title="Today's P&amp;L against the daily loss limit / profit target"><label>Today</label><b id="kDay">—</b></div>
+    <div class="kpi-mini" id="kpBooked"><label>Booked P&amp;L</label><b id="kBooked">—</b><small id="kBookedWL"></small></div>
+    <div class="kpi-mini" id="kpOpenPl"><label>Open P&amp;L</label><b id="kOpenPl">—</b><small id="kOpenWL"></small></div>
+    <div class="kpi-mini day-pill" id="dayPill"><label>Net P&amp;L today</label><b id="kDay">—</b><small id="kLimits"></small></div>
+    <div class="kpi-mini"><label>Open trades</label><b id="kOpen">0</b></div>
+    <div class="kpi-mini"><label>Booked trades</label><b id="kTrades">0</b></div>
+    <div class="kpi-mini"><label>Win rate today</label><b id="kWin">—</b></div>
   </div>
   <div class="top-actions">
     <div class="clock" id="clock">--:--:-- ET</div>
     <button class="btn ghost" id="soundBtn" title="Voice + sound alerts">🔇 Sound off</button>
+    <button class="btn ghost" id="stopBtn" title="Stop taking new trades for the rest of today (open positions keep their stop and target)">⏸ Stop today</button>
+    <button class="btn danger" id="killBtn" title="KILL SWITCH: close ALL open positions right now at the market">⛔ KILL SWITCH</button>
     <select id="themeSel" class="select" title="Theme">
       <option value="light">☀️ Daylight</option>
       <option value="midnight">🌌 Midnight</option>
@@ -76,8 +78,9 @@
         <span class="ohlc" id="ohlc"></span><span class="ohlc" id="lvls"></span></div>
       <div class="chart-tools">
         <label class="chk" title="Update the forming 5-minute candle every second (off = candles appear only when each 5-minute bar closes)"><input type="checkbox" id="optLive" checked /> Live candle</label>
+        <label class="chk" title="Show only the open trade's zone; hide earlier trades' zones and boxes"><input type="checkbox" id="optCurrent" checked /> Current trade only</label>
         <label class="chk" title="TradingView Swing indicator lines: red = swing high, cyan = swing low, extended until price crosses"><input type="checkbox" id="optLines" checked /> Swing lines</label>
-        <label class="chk"><input type="checkbox" id="optInvalid" checked /> Invalid swings</label>
+        <label class="chk" title="Show swings that got no box (intermediate, range-bound, wick or key-level filter)"><input type="checkbox" id="optInvalid" /> Invalid swings</label>
         <label class="chk"><input type="checkbox" id="optEma" checked /> EMA 9/21</label>
         <label class="chk"><input type="checkbox" id="optVol" checked /> Volume</label>
         <label class="chk"><input type="checkbox" id="optZones" checked /> Trade zones</label>
@@ -135,6 +138,7 @@
           <button data-p="daily" class="active">Daily</button><button data-p="weekly">Weekly</button>
           <button data-p="monthly">Monthly</button><button data-p="by_symbol">By symbol</button>
         </div>
+        <select id="repDay" class="select sm" title="Report for one day or all days"><option value="">All days</option></select>
         <div class="rep-actions">
           <button class="btn primary sm" id="dlHtml">⬇ Full HTML report</button>
           <button class="btn ghost sm" id="dlCsv">⬇ CSV</button>
@@ -143,7 +147,19 @@
       </div>
       <div class="kpi-grid" id="repKpis"></div>
       <div class="rep-split">
-        <div class="eq-card"><div class="eq-h"><span class="muted sm-t">Equity curve <small>(ET, at each trade exit)</small></span><span class="eq-info" id="eqInfo">Hover the curve to see when each profit / loss was made</span></div><div id="eqChart"></div></div>
+        <div class="eq-card">
+          <div class="eq-h">
+            <div class="seg sm" id="eqView">
+              <button data-v="equity" class="active" title="Running total of closed-trade P&L">Equity curve</button>
+              <button data-v="daily" title="Net P&L of each day">Daily P&L</button>
+              <button data-v="trades" title="P&L of every closed trade, in exit order">Each trade</button>
+            </div>
+            <span class="eq-sum" id="eqSum"></span>
+            <button class="btn ghost sm" id="eqFit" title="Zoom out to show everything">Fit</button>
+          </div>
+          <div class="eq-wrap"><div id="eqChart"></div><div class="eq-tip hidden" id="eqTip"></div></div>
+          <div class="eq-info" id="eqInfo">Hover the chart for the details · scroll to zoom · drag to move</div>
+        </div>
         <div class="rep-table"><table class="grid" id="repTable"></table></div>
       </div>
     </div>
@@ -175,6 +191,8 @@
           <label class="chk"><input type="checkbox" id="s_rth_only" /> Swings from regular hours only</label>
           <label class="chk"><input type="checkbox" id="s_swing_reset_daily" /> Restart swing count each day</label>
           <label class="chk" title="A swing high must be followed by a swing low (and vice versa). A second high before any low is skipped - no box, no trade."><input type="checkbox" id="s_skip_intermediate_swings" /> Skip intermediate swings (high &rarr; low &rarr; high only)</label>
+          <label class="chk" title="In a consolidation the swings are small. A swing only counts when it is at least this many times the session's average 5-minute candle range away from the previous swing on the other side; smaller ones get no box and no trade."><input type="checkbox" id="s_range_filter_enabled" /> Skip range-bound swings</label>
+          <label>Min swing size (&times; avg 5m range)<input type="number" min="0" step="0.1" id="s_min_swing_atr" /></label>
         </div>
         <div class="set-card">
           <h4>Risk &amp; trade</h4>
@@ -198,9 +216,12 @@
           <h4>Daily limits <small>(all symbols, booked + open P&amp;L)</small></h4>
           <label class="chk"><input type="checkbox" id="s_daily_loss_enabled" /> Lock trading after a daily loss</label>
           <label>Max loss / day ($)<input type="number" min="0" step="50" id="s_daily_loss_usd" /></label>
-          <label class="chk"><input type="checkbox" id="s_daily_profit_enabled" /> Lock trading after a daily profit</label>
+          <label class="chk"><input type="checkbox" id="s_profit_tier_enabled" /> Book part of every position at a first profit level</label>
+          <label>First profit level / day ($)<input type="number" min="0" step="100" id="s_profit_tier_usd" /></label>
+          <label>Close % of each open position<input type="number" min="1" max="100" step="5" id="s_profit_tier_pct" /></label>
+          <label class="chk"><input type="checkbox" id="s_daily_profit_enabled" /> Close everything and lock at a daily profit</label>
           <label>Profit target / day ($)<input type="number" min="0" step="100" id="s_daily_profit_usd" /></label>
-          <div class="muted sm-t">When the day reaches the limit, every open trade is closed at the last price and no new trades are taken until the next day.</div>
+          <div class="muted sm-t">Loss limit / profit target: every open trade is closed at the last price and no new trades are taken until the next day. First profit level: that % of every open position is closed once; trading continues.</div>
         </div>
         <div class="set-card">
           <h4>Session (ET)</h4>
@@ -208,6 +229,10 @@
           <label>Session end<input type="time" id="s_session_end" /></label>
           <label>No new entries after<input type="time" id="s_entry_cutoff" /></label>
           <label>Flatten open trades at<input type="time" id="s_flatten_time" /></label>
+          <label class="chk"><input type="checkbox" id="s_half_size_enabled" /> Smaller positions later in the day</label>
+          <label>From (ET)<input type="time" id="s_half_size_after" /></label>
+          <label>Size (% of normal)<input type="number" min="1" max="100" step="5" id="s_half_size_pct" /></label>
+          <div class="muted sm-t warn-t hidden" id="halfWarn"></div>
         </div>
         <div class="set-card">
           <h4>Key-level filter</h4>
