@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 import math
 import random
+import sys
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -159,6 +160,8 @@ class DatabentoFeed(BaseFeed):
                 self.run()
                 return
             except Exception as e:
+                if self.stop_evt.is_set() or sys.is_finalizing():
+                    return          # the app is shutting down: nothing to report or retry
                 log.exception("databento feed error")
                 self.set_status("error", f"{e} - retrying in {wait}s")
                 try:
