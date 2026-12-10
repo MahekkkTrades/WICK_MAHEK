@@ -16,7 +16,7 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Body
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import reports
+from . import reports, sectors
 from .feeds import DatabentoFeed, SimFeed, YahooLiveFeed, run_backtest
 from .store import Store
 from .strategy import Engine, NY, settle_trade, _hm
@@ -366,6 +366,12 @@ def state():
         "day": hub.engine.day_status() if hub.engine else None,
         "backtest": hub.backtest_status,
     }
+
+
+@app.get("/api/sectors")
+def sector_performance():
+    """Today's % change of the 11 sectors (SPDR sector ETFs), best first."""
+    return sectors.performance()
 
 
 @app.get("/api/chart/{sym}")

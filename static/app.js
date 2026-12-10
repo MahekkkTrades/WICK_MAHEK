@@ -898,4 +898,74 @@ const savedTheme = localStorage.getItem('edge.theme2');
 setTheme(THEMES.includes(savedTheme) ? savedTheme : 'light');
 setSoundBtn();
 init(false).then(connect);
+
+// ---------- sector performance (Finviz-style 1 day performance) ----------
+const esc = (x) => String(x).replace(/[&<>"']/g, ch => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;"}[ch]));
+function niceStep(max) {
+  const raw = max / 5, p = Math.pow(10, Math.floor(Math.log10(raw)));
+  return [1, 2, 2.5, 5, 10].map(m => m * p).find(v => v >= raw) || raw;
+}
+function renderSectors(d) {
+  const list = $('#secList'), asof = $('#secAsof'), bench = $('#secBench');
+  if (!list) return;
+  if (!d || !d.ok || !d.sectors.length) {
+    list.innerHTML = `<div class="sec-err">Sector data unavailable${d && d.errors && d.errors.length ? ': ' + esc(d.errors[0]) : ''}</div>`;
+    asof.textContent = '';
+    return;
+  }
+  const rows = d.sectors, vals = rows.map(r => r.chg);
+  const lo = Math.min(0, ...vals), hi = Math.max(0, ...vals);
+  const mixed = lo < 0 && hi > 0;
+  // one sign only -> bars grow from the left by size (Finviz look); mixed -> around a zero line
+  const span = mixed ? (hi - lo) : Math.max(Math.abs(lo), Math.abs(hi));
+  const step = niceStep(span || 1);
+  const top = Math.ceil((span || 1) / step) * step;
+  let zero, pos;                                   // position on the bar track, in %
+  if (mixed) {
+    const L = Math.ceil(-lo / step) * step, R = Math.ceil(hi / step) * step, tot = L + R;
+    zero = L / tot * 100; pos = v => zero + v / tot * 100;
+  } else {
+    zero = 0; pos = v => Math.abs(v) / top * 100;
+  }
+  const strong = Math.max(...vals.map(Math.abs)) * 0.5;
+  list.innerHTML = rows.map(r => {
+    const v = r.chg, up = v >= 0, a = pos(0), b = pos(mixed ? v : v);
+    const left = Math.min(a, b), width = Math.max(Math.abs(b - a), 0.6);
+    const lbl = (v > 0 ? '+' : '') + v.toFixed(2);   // signed, 2 decimals, like Finviz
+    const tip = `${r.sector} (${r.etf})\n${r.price.toFixed(2)} vs prev close ${r.prev_close.toFixed(2)}: ${lbl}%`;
+    return `<div class="sec-row" title="${esc(tip)}"><span class="nm">${esc(r.sector)}</span>
+      <span class="sec-track">${mixed ? `<i class="sec-zero" style="left:${zero.toFixed(2)}%"></i>` : ''}
+      <i class="sec-bar ${up ? 'up' : 'dn'}${Math.abs(v) < strong ? ' weak' : ''}" style="left:${left.toFixed(2)}%;width:${width.toFixed(2)}%"></i>
+      </span><b class="sec-val" style="color:${v > 0 ? 'var(--up)' : v < 0 ? 'var(--down)' : 'var(--muted)'}">${lbl}%</b></div>`;
+  }).join('') + (() => {
+    const ticks = [];
+    if (mixed) {
+      for (let v = -Math.ceil(-lo / step) * step; v <= Math.ceil(hi / step) * step + 1e-9; v += step) ticks.push(v);
+    } else for (let v = 0; v <= top + 1e-9; v += step) ticks.push(lo < 0 ? -v : v);
+    const fmt = v => (Math.abs(v) < 1e-9 ? '0' : (+v.toFixed(2)).toString()) + '%';
+    return `<div class="sec-axis">${ticks.map(v => `<span style="left:${pos(mixed ? v : v).toFixed(2)}%">${fmt(v)}</span>`).join('')}</div>`;
+  })();
+  const today = d.is_today;
+  asof.textContent = today ? `today · ${d.as_of || ''}${d.stale ? ' (stale)' : ''}` : `last session ${d.day}`;
+  asof.title = today ? 'Change since the previous session close, updated every minute' : 'Market not open yet today: showing the last completed session';
+  if (d.bench) {
+    const v = d.bench.chg, c = v >= 0 ? 'var(--up)' : 'var(--down)';
+    bench.innerHTML = `S&amp;P 500 (SPY) <b style="color:${c}">${v > 0 ? '+' : ''}${v.toFixed(2)}%</b>`;
+  } else bench.textContent = '';
+}
+let secLast = null;
+async function loadSectors() {
+  if (document.hidden && secLast) return;          // no requests while the tab is in the background
+  try { secLast = await api('/api/sectors'); }
+  catch (e) {
+    const m = String(e.message || e);
+    // 404 = the page is newer than the running server: it has to be restarted once
+    const msg = /not found/i.test(m) ? 'the screener server is an older version. Restart it (run_windows.bat, then Enter) to turn this on' : m;
+    secLast = secLast && secLast.ok ? secLast : { ok: false, errors: [msg] };
+  }
+  renderSectors(secLast);
+}
+loadSectors();
+setInterval(loadSectors, 60000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) loadSectors(); });
 })();

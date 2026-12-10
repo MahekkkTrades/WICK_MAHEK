@@ -57,7 +57,13 @@
     </form>
     <div class="watch-head"><span>Symbol</span><span>Last</span><span>Chg</span><span>Box</span></div>
     <div id="watchList" class="watch-list"></div>
-    <div class="legend-box">
+    <div class="sector-box" id="sectorBox">
+      <div class="sec-h"><b>1 DAY PERFORMANCE</b><span class="sec-asof" id="secAsof">loading…</span></div>
+      <div class="sec-bench" id="secBench"></div>
+      <div class="sec-list" id="secList"></div>
+      <div class="sec-src" id="secSrc" title="Each sector = its SPDR Select Sector ETF (market-cap weighted S&amp;P 500 stocks of that sector). Change vs the previous session's close. Updates every minute.">Sector ETFs · vs previous close</div>
+      <details class="legend-more"><summary>Chart legend</summary>
+        <div class="legend-box">
       <div><i class="sw short"></i> Swing high → SHORT at open of the candle after it</div>
       <div><i class="sw long"></i> Swing low → LONG at open of the candle after it</div>
       <div><i class="sw" style="border-top:2px solid #ef4444"></i><i class="sw" style="border-top:2px solid #22d3ee;margin-left:2px"></i> Swing high / low lines (strength 10/10)</div>
@@ -67,6 +73,8 @@
       <div><i class="sw" style="border-top:2px dotted #a78bfa"></i> PMH / PML (today's pre-market)</div>
       <div>Swings alternate: high &rarr; low &rarr; high. A second swing high before a swing low (or low before high) is an <b>intermediate</b> swing and is skipped (toggle in Strategy Settings).</div>
       <div>Swings = TradingView <b>Swing</b> indicator pivots (10 bars left, 10 right, source High/Low). Entry at the open of the candle right after the swing candle. SL = entry ± $1 / $2 / $3 by price, target 1:1.5, then the next swing. Note: a 10/10 swing is only confirmed 10 candles later, so live these entries are back-filled (hindsight).</div>
+        </div>
+      </details>
     </div>
     <div class="col-resizer" id="watchResizer" title="Drag to resize the universe panel (double-click to reset)"></div>
   </aside>
