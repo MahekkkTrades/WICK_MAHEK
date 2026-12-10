@@ -132,7 +132,10 @@ class Hub:
     def start_feed(self):
         with self.restart_lock:
             if self.feed:
-                self.feed.stop()
+                old = self.feed
+                old.stop()                       # closes its Databento session at once
+                if old.thread and old.thread is not threading.current_thread():
+                    old.thread.join(timeout=15)  # never two live sessions at the same time
             trade_mode = "live" if self.feed_mode in ("live", "yahoo") else "sim"
             self.engine = Engine(self.cfg, self.emit, store=self.store, mode=trade_mode)
             if trade_mode == "live":      # kill switch / stop / manual closes of today, repeated on replay

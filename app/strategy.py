@@ -230,6 +230,19 @@ class Engine:
         self._ctl_done = 0
         self.last_ts = 0
 
+    def reset_stream_state(self):
+        """Forget everything built from market data before a full replay of today (reconnect).
+        Day P&L, locks and the profit tier are rebuilt by the replay; user controls (kill
+        switch / stop) are kept and applied again at their original time."""
+        with self.lock:
+            self.symbols.clear()
+            self.day_booked.clear()
+            self.day_lock.clear()
+            self.day_tier.clear()
+            self._ctl_done = 0
+            self.last_ts = 0
+            self.cur_day = None
+
     # ------------------------------------------------------------------ utils
     @property
     def s(self) -> dict:
@@ -710,8 +723,9 @@ class Engine:
         hit_r = p.rr
         p.stage += 1
         if n > 0:
-            self._book(ts, (px - p.entry) * sign * n)
-            p.realized = round(p.realized + (px - p.entry) * sign * n, 2)
+            amt = round((px - p.entry) * sign * n, 2)
+            self._book(ts, amt)
+            p.realized = round(p.realized + amt, 2)
             p.qty_open -= n
             tag = f"{datetime.fromtimestamp(ts, NY):%H:%M} @ {px:.2f} x {n} ({hit_r:g}R)"
             p.fills = f"{p.fills}; {tag}" if p.fills else tag
@@ -737,8 +751,9 @@ class Engine:
             return
         sign = 1 if p.side == "LONG" else -1
         rest = p.qty_open if p.qty_open else (0 if p.stage else p.qty)   # old trades: qty_open 0
-        total = p.realized + (price - p.entry) * sign * rest
-        self._book(ts, (price - p.entry) * sign * rest)
+        last_fill = round((price - p.entry) * sign * rest, 2)
+        total = round(p.realized + last_fill, 2)
+        self._book(ts, last_fill)
         booked_qty = p.qty - rest
         # exit = average exit price over every share (partials + this final fill)
         avg = p.entry + sign * (total / p.qty) if p.qty else price
@@ -822,8 +837,9 @@ class Engine:
             self._exit(st, ts, st.last, reason, replay)
             return left
         sign = 1 if p.side == "LONG" else -1
-        self._book(ts, (st.last - p.entry) * sign * n)
-        p.realized = round(p.realized + (st.last - p.entry) * sign * n, 2)
+        amt = round((st.last - p.entry) * sign * n, 2)
+        self._book(ts, amt)
+        p.realized = round(p.realized + amt, 2)
         p.qty_open = left - n
         tag = f"{datetime.fromtimestamp(ts, NY):%H:%M} @ {st.last:.2f} x {n} ({reason})"
         p.fills = f"{p.fills}; {tag}" if p.fills else tag
@@ -834,7 +850,7 @@ class Engine:
 
     def _book(self, ts: int, amount: float):
         d = ny_date(ts)
-        self.day_booked[d] = self.day_booked.get(d, 0.0) + amount
+        self.day_booked[d] = round(self.day_booked.get(d, 0.0) + amount, 2)
 
     def day_pnl(self, day: str) -> float:
         """Booked P&L of `day` (all symbols, partials included) + open P&L at the last price."""

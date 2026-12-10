@@ -129,7 +129,12 @@ class DatabentoFeed(BaseFeed):
             start = now - timedelta(hours=23)
 
         self.set_status("connecting", f"Connecting to Databento {self.dataset} / {self.schema}")
-        self.client = db.Live(key=self.key, reconnect_policy="reconnect")
+        # Exactly ONE live connection per screener. The client does not reconnect on its own
+        # (that, together with our retry loop, used to leave extra sessions open until
+        # Databento refused new ones: "User has reached their open connection limit").
+        # If the link drops we close it and open a fresh one, replaying today.
+        self._close_client()
+        self.client = db.Live(key=self.key, reconnect_policy="none")
         self.client.add_callback(self._on_record, self._on_error)
         self.client.subscribe(dataset=self.dataset, schema=self.schema, stype_in="raw_symbol",
                               symbols=self.symbols,
@@ -139,18 +144,37 @@ class DatabentoFeed(BaseFeed):
         self.client.start()
         self.set_status("replay" if self.replaying else "live",
                         "Replaying today's session..." if self.replaying else "Streaming live")
-        while not self.stop_evt.is_set():
-            time.sleep(1.0)
-            nowt = time.time()
-            if self.replaying and (self.last_rec_ts >= nowt - 20 or nowt - self.connect_wall > 8 and self.records == 0):
-                self.replaying = False
-                self.set_status("live", f"Streaming live ({self.records:,} records replayed)", resync=True)
-            if not self.replaying:
-                self.engine.on_clock(int(nowt))
         try:
-            self.client.stop()
+            while not self.stop_evt.is_set():
+                time.sleep(1.0)
+                nowt = time.time()
+                if not self.client.is_connected():
+                    raise ConnectionError("Databento connection closed")
+                if self.replaying and (self.last_rec_ts >= nowt - 20 or nowt - self.connect_wall > 8 and self.records == 0):
+                    self.replaying = False
+                    self.set_status("live", f"Streaming live ({self.records:,} records replayed)", resync=True)
+                if not self.replaying:
+                    self.engine.on_clock(int(nowt))
+        finally:
+            self._close_client()
+
+    def _close_client(self):
+        """Close the live session now and wait (briefly) until Databento has released it."""
+        c, self.client = self.client, None
+        if c is None:
+            return
+        try:
+            c.terminate()
         except Exception:
             pass
+        try:
+            c.block_for_close(timeout=5)
+        except Exception:
+            pass
+
+    def stop(self):
+        super().stop()
+        self._close_client()
 
     def _run_safe(self):
         """Run with automatic retry (network drops, gateway restarts, bad key shows in UI)."""
@@ -162,27 +186,33 @@ class DatabentoFeed(BaseFeed):
             except Exception as e:
                 if self.stop_evt.is_set() or sys.is_finalizing():
                     return          # the app is shutting down: nothing to report or retry
-                log.exception("databento feed error")
-                self.set_status("error", f"{e} - retrying in {wait}s")
-                try:
-                    if self.client:
-                        self.client.terminate()
-                except Exception:
-                    pass
+                self._close_client()
+                msg = str(e)
+                if "connection limit" in msg.lower():
+                    msg = ("Databento: too many open live connections for this key (another copy of the "
+                           "screener, e.g. on Render, may be using it)")
+                    log.warning("%s - retrying in %ss", msg, wait)
+                else:
+                    log.exception("databento feed error")
+                self.set_status("error", f"{msg} - retrying in {wait}s")
                 if self.stop_evt.wait(wait):
                     return
                 wait = min(wait * 2, 120)
-                # restart engine state for a clean replay of today's session
-                with self.engine.lock:
-                    self.engine.symbols.clear()
+                # clean replay of today's session: forget everything built from the old stream,
+                # including the day's booked P&L (it is rebuilt by the replay, never counted twice)
+                self.engine.reset_stream_state()
+                self.records, self.last_rec_ts = 0, 0
 
     def _on_error(self, exc: Exception):
         log.error("databento callback error: %s", exc)
 
     def _on_record(self, rec):
         import databento as db
+        client = self.client
+        if client is None:
+            return
         if isinstance(rec, db.OHLCVMsg):
-            sym = self.client.symbology_map.get(rec.instrument_id)
+            sym = client.symbology_map.get(rec.instrument_id)
             if sym is None:
                 return
             ts = rec.ts_event // 1_000_000_000
