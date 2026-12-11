@@ -733,7 +733,7 @@ const DEFAULT_PLAN = [{ r: 1, pct: 50, sl: 0 }, { r: 1.5, pct: 25, sl: 1 }, { r:
 function planRows() { const p = S.cfg.strategy.scale_plan; return Array.isArray(p) && p.length ? p : (S.cfg.strategy.scale_plan = DEFAULT_PLAN.map(x => ({ ...x }))); }
 /* stop choices after a target of r R: original stop, breakeven, then every 0.25R below the target */
 function slChoices(r) {
-  const out = [[-1, 'Original stop'], [0, 'Breakeven (entry)']];
+  const out = [[-1, 'Original SL'], [0, 'Breakeven']];
   for (let v = 0.25; v < r - 1e-9; v = +(v + 0.25).toFixed(2)) out.push([v, `${v}R`]);
   return out;
 }
