@@ -19,7 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from . import reports, sectors
 from .feeds import DatabentoFeed, SimFeed, YahooLiveFeed, run_backtest
 from .store import Store
-from .strategy import Engine, NY, settle_trade, _hm
+from .strategy import DEFAULT_SCALE_PLAN, Engine, NY, settle_trade, _hm
 
 ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / ".env")
@@ -42,11 +42,14 @@ def load_cfg(store: Store | None = None) -> dict:
             store.set_kv("config", json.dumps(cfg))
     s = cfg.setdefault("strategy", {})
     s.setdefault("skip_intermediate_swings", True)   # strict high/low alternation
-    # scale-out ladder: 1R -> book 50%, SL breakeven, TP 1.5R -> book 50%, SL 1R, TP 2R -> 25% ...
+    # scale-out plan (% of the ORIGINAL shares): 1R book 50%, SL breakeven -> 1.5R book 25%, SL 1R
+    # -> 2R book 15%, SL breakeven -> the last 10% runs with no target until stop / EOD / manual
     s.setdefault("scale_out_enabled", True)
-    s.setdefault("scale_first_r", 1.0)
-    s.setdefault("scale_step_r", 0.5)
-    s.setdefault("scale_book_pcts", "50,50,25")
+    if not isinstance(s.get("scale_plan"), list) or not s["scale_plan"]:
+        s["scale_plan"] = [dict(x) for x in DEFAULT_SCALE_PLAN]
+    s.setdefault("scale_hold_rest", True)
+    for old in ("scale_first_r", "scale_step_r", "scale_book_pcts"):   # replaced by scale_plan
+        s.pop(old, None)
     # daily limits: stop trading (and flatten) once the day is -$500 or +$3000
     s.setdefault("daily_loss_enabled", True)
     s.setdefault("daily_loss_usd", 500)

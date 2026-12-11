@@ -132,6 +132,10 @@ applyBottomUi();
 /* run fn at most once per `ms` while events keep arriving (live bursts, fast markets) */
 const coalesce = (fn, ms) => { let tm = 0; return () => { if (!tm) tm = setTimeout(() => { tm = 0; fn(); }, ms); }; };
 const fmt = (v, d = 2) => (v == null || isNaN(v)) ? '—' : Number(v).toFixed(d);
+/* an open trade past its last scale-out target: the rest runs with no target */
+const isRunner = (t) => { const s = (S.cfg && S.cfg.strategy) || {};
+  return !t.exit_t && t.status !== 'CLOSED' && !!s.scale_out_enabled && s.scale_hold_rest !== false &&
+    (t.stage || 0) >= (Array.isArray(s.scale_plan) && s.scale_plan.length ? s.scale_plan.length : 3); };
 const money = (v) => (v < 0 ? '-$' : '$') + Math.abs(v || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const etFmt = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hour: '2-digit', minute: '2-digit', hour12: false });
 const etFull = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', month: 'short', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
@@ -260,13 +264,13 @@ function setPosition() {
   const card = $('#posCard');
   if (!p) { card.classList.add('hidden'); return; }
   priceLines.push(candle.createPriceLine({ price: p.entry, color: css('--accent'), lineWidth: 1, lineStyle: 0, title: `${p.side} entry` }));
-  priceLines.push(candle.createPriceLine({ price: p.sl, color: css('--down'), lineWidth: 1, lineStyle: 2, title: p.stage ? (p.sl_r > 0 ? `SL trail ${p.sl_r}R` : 'SL breakeven') : 'SL' }));
-  priceLines.push(candle.createPriceLine({ price: p.tp, color: css('--up'), lineWidth: 1, lineStyle: 2, title: 'TP 1:' + p.rr }));
+  priceLines.push(candle.createPriceLine({ price: p.sl, color: css('--down'), lineWidth: 1, lineStyle: 2, title: p.stage ? (p.sl_r > 0 ? `SL trail ${p.sl_r}R` : p.sl_r === 0 ? 'SL breakeven' : 'SL') : 'SL' }));
+  if (!isRunner(p)) priceLines.push(candle.createPriceLine({ price: p.tp, color: css('--up'), lineWidth: 1, lineStyle: 2, title: 'TP 1:' + p.rr }));
   const openQ = p.stage ? p.qty_open : p.qty;
   const last = w.last, per = p.side === 'LONG' ? last - p.entry : p.entry - last, upnl = per * openQ + (p.realized || 0);
   card.classList.remove('hidden');
   card.innerHTML = `<div class="t"><span class="badge ${p.side}">${p.side}</span> ${openQ}${p.stage ? '/' + p.qty : ''} × ${S.sel} @ ${fmt(p.entry)}</div>
-    <div>SL <b class="neg">${fmt(p.sl)}</b>${p.stage ? ` (${p.sl_r > 0 ? p.sl_r + 'R locked' : 'breakeven'})` : ''} · TP <b class="pos">${fmt(p.tp)}</b> (${p.rr}R) · risk ${fmt(p.risk_per_share)}/sh</div>
+    <div>SL <b class="neg">${fmt(p.sl)}</b>${p.stage ? ` (${p.sl_r === 0 ? 'breakeven' : p.sl_r <= -1 ? 'original stop' : p.sl_r + 'R'})` : ''} · ${isRunner(p) ? '<b class="pos">runner</b> (no target)' : `TP <b class="pos">${fmt(p.tp)}</b> (${p.rr}R)`} · risk ${fmt(p.risk_per_share)}/sh</div>
     ${p.stage ? `<div>Booked ${p.qty - p.qty_open} sh at ${p.stage} target${p.stage > 1 ? 's' : ''}: <b class="pos">${money(p.realized)}</b></div>` : ''}
     <div>Open P&L <b class="${upnl >= 0 ? 'pos' : 'neg'}">${money(upnl)}</b> (${fmt(per / p.risk_per_share)}R)</div>
     <button class="btn danger sm" style="margin-top:6px" onclick="closePos('${S.sel}')">Close now</button>`;
@@ -423,7 +427,7 @@ function drawLoop() {
       // labels
       const tpY = t.side === 'LONG' ? yt + 12 : yt - 12, slY = t.side === 'LONG' ? ys - 12 : ys + 12;
       const steps = [...(t.fills || '').matchAll(/\(([\d.]+)R\)/g)].map(m => m[1] + 'R ✓');
-      pill(`TP ${fmt(t.tp)}  +${money(rew$)}  (${t.rr}R)` + (steps.length ? `   hit: ${steps.join('  ')}` : ''), x1 + 4, tpY, hexA(up, 0.95));
+      pill((isRunner(t) ? `RUNNER ${t.qty_open} sh · no target` : `TP ${fmt(t.tp)}  +${money(rew$)}  (${t.rr}R)`) + (steps.length ? `   hit: ${steps.join('  ')}` : ''), x1 + 4, tpY, hexA(up, 0.95));
       pill(t.stage ? `SL ${fmt(t.sl)}  ${t.sl_r > 0 ? 'trail ' + t.sl_r + 'R' : 'breakeven'}` : `SL ${fmt(t.sl)}  -${money(risk$)}`, x1 + 4, slY, hexA(dn, 0.95));
       const res = t.exit_t ? `  →  ${t.reason} ${t.pnl >= 0 ? '+' : ''}${money(t.pnl)}` : '  →  OPEN';
       pill(`${t.side} ${t.qty} @ ${fmt(t.entry)}${res}`, x1 + 4, t.side === 'LONG' ? ye + 13 : ye - 13, 'rgba(15,23,42,.92)', t.exit_t ? (t.pnl >= 0 ? up : dn) : '#fff');
@@ -684,7 +688,7 @@ function btStatus(st) {
 /* ------------------------------------------------------------ settings */
 const FIELDS = ['timeframe_min', 'swing_left', 'swing_right', 'entry_mode', 'swing_reset_daily', 'skip_intermediate_swings', 'use_wick_filter', 'sl_from', 'trade_premarket', 'entry_window_bars', 'min_wick', 'rth_only', 'rr', 'sizing_mode', 'buying_power_usd', 'risk_usd', 'fixed_qty',
   'one_trade_per_symbol', 'session_start', 'session_end', 'entry_cutoff', 'flatten_time',
-  'require_level_touch', 'premarket_start', 'scale_out_enabled', 'scale_first_r', 'scale_step_r', 'scale_book_pcts',
+  'require_level_touch', 'premarket_start', 'scale_out_enabled', 'scale_hold_rest',
   'daily_loss_enabled', 'daily_loss_usd', 'daily_profit_enabled', 'daily_profit_usd',
   'profit_tier_enabled', 'profit_tier_usd', 'profit_tier_pct', 'half_size_enabled', 'half_size_after', 'half_size_pct',
   'range_filter_enabled', 'min_swing_atr'];
@@ -724,22 +728,77 @@ function setDay(d) {
   sb.textContent = stopped ? '▶ Resume' : '⏸ Stop today'; sb.classList.toggle('on', stopped);
   sb.disabled = !!d.locked && !stopped;
 }
-/* live preview of the scale-out ladder, built from the inputs (not yet saved) */
-function scaleHint() {
-  const on = $('#s_scale_out_enabled').checked, f = +$('#s_scale_first_r').value || 1, st = Math.max(0.05, +$('#s_scale_step_r').value || 0.5);
-  const p = String($('#s_scale_book_pcts').value || '50').split(/[,;]/).map(Number).filter(x => x > 0).map(x => Math.min(x, 100));
-  const pcts = p.length ? p : [50];
-  if (!on) { $('#scaleHint').innerHTML = `Off: one target at 1:${S.cfg?.strategy?.rr ?? '—'} (RR above), stop never moves.`; return; }
-  const rows = []; let left = 100, sl = 'breakeven';
-  for (let i = 0; i < 5 && left > 0.5; i++) {
-    const lvl = +(f + i * st).toFixed(2), pct = pcts[Math.min(i, pcts.length - 1)], book = pct >= 100 ? left : left * pct / 100;
-    left -= book; sl = i === 0 ? 'breakeven' : `${+(lvl - st).toFixed(2)}R`;
-    rows.push(`<b>${lvl}R</b>: book ${pct}% (${book.toFixed(1)}% of size) · SL → ${sl} · next TP ${+(lvl + st).toFixed(2)}R`);
-  }
-  $('#scaleHint').innerHTML = rows.join('<br>') + (left > 0.5 ? `<br>…continues the same way (${left.toFixed(1)}% still open) until the trailed SL or EOD.` : '') +
-    '<br><span class="muted">Whole shares: the % is rounded down; when less than 1 share would be booked (e.g. 50% of 1 share), the remaining shares are booked completely.</span>';
+/* scale-out plan: one row per target (R), % of the ORIGINAL shares booked there, stop moved to (R) */
+const DEFAULT_PLAN = [{ r: 1, pct: 50, sl: 0 }, { r: 1.5, pct: 25, sl: 1 }, { r: 2, pct: 15, sl: 0 }];
+function planRows() { const p = S.cfg.strategy.scale_plan; return Array.isArray(p) && p.length ? p : (S.cfg.strategy.scale_plan = DEFAULT_PLAN.map(x => ({ ...x }))); }
+/* stop choices after a target of r R: original stop, breakeven, then every 0.25R below the target */
+function slChoices(r) {
+  const out = [[-1, 'Original stop'], [0, 'Breakeven (entry)']];
+  for (let v = 0.25; v < r - 1e-9; v = +(v + 0.25).toFixed(2)) out.push([v, `${v}R`]);
+  return out;
 }
-['#s_scale_out_enabled', '#s_scale_first_r', '#s_scale_step_r', '#s_scale_book_pcts'].forEach(id => $(id).addEventListener('input', scaleHint));
+function slCell(t, i) {
+  const ch = slChoices(+t.r || 0), sl = +t.sl, preset = ch.some(([v]) => v === sl);
+  const opts = ch.map(([v, l]) => `<option value="${v}"${preset && v === sl ? ' selected' : ''}>${l}</option>`).join('') +
+    `<option value="custom"${preset ? '' : ' selected'}>Custom…</option>`;
+  return `<select class="select sl-sel" data-plan="${i}" data-pf="slsel" title="Where the stop moves once this target is hit">${opts}</select>` +
+    `<input type="number" step="0.05" min="-1" class="sl-custom${preset ? ' hidden' : ''}" data-plan="${i}" data-pf="sl" value="${isNaN(sl) ? 0 : sl}" title="Any R: 0 = breakeven, 1.5 = 1.5R, -0.5 = half the original risk, -1 = original stop">`;
+}
+function planTable() {
+  $('#scalePlan').innerHTML = `<tr><th>Target (R)</th><th>Book % of original</th><th>Then move SL to</th><th></th></tr>` + planRows().map((t, i) =>
+    `<tr><td><input type="number" step="0.1" min="0.1" data-plan="${i}" data-pf="r" value="${t.r}"></td>
+     <td><input type="number" step="5" min="1" max="100" data-plan="${i}" data-pf="pct" value="${t.pct}"></td>
+     <td class="sl-td">${slCell(t, i)}</td>
+     <td><span class="rm" style="cursor:pointer;color:var(--down)" data-plandel="${i}" title="Remove this target">×</span></td></tr>`).join('');
+}
+$('#scalePlan').addEventListener('input', (e) => {
+  const d = e.target.dataset; if (d.plan == null) return;
+  const row = planRows()[+d.plan];
+  if (d.pf === 'slsel') {                 // a ready-made stop, or "Custom" -> show the number box
+    const box = e.target.parentElement.querySelector('.sl-custom');
+    if (e.target.value === 'custom') { box.classList.remove('hidden'); box.focus(); }
+    else { row.sl = parseFloat(e.target.value); box.value = row.sl; box.classList.add('hidden'); }
+  } else row[d.pf] = parseFloat(e.target.value);
+  scaleHint();
+});
+// a new target changes which stops make sense: rebuild that row's choices once the edit is done
+$('#scalePlan').addEventListener('change', (e) => { if (e.target.dataset.pf === 'r') planTable(); });
+$('#scalePlan').addEventListener('click', (e) => {
+  const i = e.target.dataset.plandel; if (i == null) return;
+  const p = planRows(); if (p.length > 1) { p.splice(+i, 1); planTable(); scaleHint(); }
+});
+$('#planAdd').onclick = () => { const p = planRows(), last = p[p.length - 1] || { r: 0.5, sl: 0 };
+  p.push({ r: +(last.r + 0.5).toFixed(2), pct: 10, sl: last.r }); planTable(); scaleHint(); };
+$('#planReset').onclick = () => { S.cfg.strategy.scale_plan = DEFAULT_PLAN.map(x => ({ ...x })); $('#s_scale_hold_rest').checked = true; planTable(); scaleHint(); };
+/* live preview of the scale-out plan, built from the inputs (not yet saved) - same rules as the engine */
+function scaleHint() {
+  const on = $('#s_scale_out_enabled').checked, hold = $('#s_scale_hold_rest').checked;
+  $('#scalePlan').classList.toggle('dim', !on);
+  if (!on) { $('#scaleHint').innerHTML = `Off: one target at 1:${S.cfg?.strategy?.rr ?? '—'} (RR above), stop never moves.`; return; }
+  const plan = planRows().filter(x => x.r > 0 && x.pct > 0).slice().sort((a, b) => a.r - b.r);
+  const slTxt = (v) => v <= -1 ? 'original stop' : v === 0 ? 'breakeven' : v < 0 ? `${v}R (below entry)` : `${v}R`;
+  const warns = [];
+  const rows = []; let cum = 0;
+  plan.forEach((x, i) => {
+    const pct = Math.min(x.pct, 100 - cum); if (pct <= 0) return;
+    cum += pct; const lastRung = i === plan.length - 1 || cum >= 100;
+    const sl = Math.max(-1, Math.min(isNaN(x.sl) ? 0 : x.sl, x.r - 0.01));
+    if (!isNaN(x.sl) && x.sl >= x.r) warns.push(`⚠ At 1:${x.r} the stop (${x.sl}R) must be below the target: it will be used as ${+sl.toFixed(2)}R.`);
+    if (x.sl < -1) warns.push(`⚠ At 1:${x.r} the stop (${x.sl}R) is beyond the original stop: the original stop (-1R) is used.`);
+    const book = lastRung && !hold ? 100 - (cum - pct) : pct;
+    rows.push(`<b>1:${x.r}</b> → book ${+book.toFixed(1)}% of the original shares · SL → ${slTxt(sl)}` +
+      (lastRung ? '' : ` · next target 1:${plan[i + 1].r}`));
+    if (lastRung && !hold) cum = 100;
+  });
+  const left = +(100 - cum).toFixed(1), ex = (q) => { let c = 0, b = []; for (const x of plan) { c = Math.min(100, c + x.pct); b.push(Math.floor(q * c / 100 + 1e-9)); }
+    if (!hold) b[b.length - 1] = q;
+    return b.map((v, i) => v - (b[i - 1] || 0)).join(' / ') + (hold ? ` → ${q - b[b.length - 1]} runner` : ''); };
+  $('#scaleHint').innerHTML = rows.join('<br>') +
+    (left > 0 ? `<br><b>${left}%</b> runner: no target, closes only at its stop, end of day, manual close, kill switch or a day limit.` : '<br>All shares are booked by the last target.') +
+    (warns.length ? `<br><span class="warn-t">${warns.join('<br>')}</span>` : '') +
+    `<br><span class="muted">Whole shares, rounded down on the running total: 100 sh → ${ex(100)} · 37 sh → ${ex(37)}.</span>`;
+}
+['#s_scale_out_enabled', '#s_scale_hold_rest'].forEach(id => $(id).addEventListener('input', scaleHint));
 /* afternoon size only matters if entries are still allowed after it starts */
 function halfWarn() {
   const on = $('#s_half_size_enabled').checked, from = $('#s_half_size_after').value, cut = $('#s_entry_cutoff').value, w = $('#halfWarn');
@@ -752,7 +811,7 @@ function renderSettings() {
   const s = S.cfg.strategy;
   for (const f of FIELDS) { const el = $('#s_' + f); if (!el) continue; if (el.type === 'checkbox') el.checked = !!s[f]; else el.value = s[f]; }
   updateSizingControls(s.sizing_mode || 'risk');
-  scaleHint(); halfWarn();
+  planTable(); scaleHint(); halfWarn();
   tierTable('#wickTiers', 'wick_tiers', 'max_wick', 'Max wick $');
   tierTable('#slTiers', 'sl_tiers', 'offset', 'SL offset $');
   $('#tfBadge').textContent = s.timeframe_min + 'm';
@@ -782,6 +841,7 @@ $('#saveCfg').onclick = async () => {
   for (const f of FIELDS) { const el = $('#s_' + f); if (!el) continue;
     s[f] = el.type === 'checkbox' ? el.checked : (el.type === 'number' ? parseFloat(el.value) : el.value); }
   s.wick_tiers = S.cfg.strategy.wick_tiers; s.sl_tiers = S.cfg.strategy.sl_tiers;
+  s.scale_plan = planRows().filter(x => x.r > 0 && x.pct > 0).map(x => ({ r: +x.r, pct: +x.pct, sl: isNaN(x.sl) ? 0 : +x.sl })).sort((a, b) => a.r - b.r);
   S.cfg = await post('/api/config', { strategy: s, restart: true });
   $('#saveMsg').textContent = 'Saved ✓ engine restarting & re-processing today’s data…'; renderSettings();
 };

@@ -189,6 +189,11 @@ body.resizing { cursor: col-resize; user-select: none; }
 .sec-err { color: var(--down); font-size: 11px; }
 .legend-more { margin-top: 6px; color: var(--muted); font-size: 12px; }
 .legend-more summary { cursor: pointer; user-select: none; }
+.tier.plan input { width: 64px; }
+.tier.plan .sl-td { display: flex; gap: 4px; align-items: center; }
+.tier.plan .sl-sel { min-width: 128px; padding: 3px 6px; }
+.tier.plan.dim { opacity: .45; }
+.plan-btns { display: flex; gap: 6px; margin: 4px 0; }
 .sw { display: inline-block; width: 18px; height: 9px; border-radius: 2px; vertical-align: middle; margin-right: 4px; }
 .sw.short { background: color-mix(in srgb, var(--down) 35%, transparent); border: 1px solid var(--down); }
 .sw.long { background: color-mix(in srgb, var(--up) 35%, transparent); border: 1px solid var(--up); }

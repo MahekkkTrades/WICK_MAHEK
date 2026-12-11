@@ -214,10 +214,11 @@
         </div>
         <div class="set-card">
           <h4>Scale-out &amp; trailing stop <small>(R = original risk)</small></h4>
-          <label class="chk"><input type="checkbox" id="s_scale_out_enabled" /> Use the scale-out ladder</label>
-          <label>First target (R)<input type="number" step="0.1" min="0.1" id="s_scale_first_r" /></label>
-          <label>Each next target + (R)<input type="number" step="0.1" min="0.05" id="s_scale_step_r" /></label>
-          <label>Book % of what is left<input type="text" id="s_scale_book_pcts" placeholder="50,50,25" /></label>
+          <label class="chk"><input type="checkbox" id="s_scale_out_enabled" /> Use the scale-out plan</label>
+          <table class="tier plan" id="scalePlan"></table>
+          <div class="plan-btns"><button class="btn ghost sm" type="button" id="planAdd">+ target</button>
+            <button class="btn ghost sm" type="button" id="planReset" title="1R 50% SL breakeven · 1.5R 25% SL 1R · 2R 15% SL breakeven · 10% runner">Default plan</button></div>
+          <label class="chk"><input type="checkbox" id="s_scale_hold_rest" /> Hold what is left after the last target with no target (closes at its stop, end of day, manual close, kill switch or a day limit)</label>
           <div class="muted sm-t" id="scaleHint"></div>
         </div>
         <div class="set-card">

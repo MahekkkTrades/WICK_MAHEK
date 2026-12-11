@@ -67,6 +67,16 @@ from datetime import datetime, timezone
 from typing import Callable, Optional
 from zoneinfo import ZoneInfo
 
+# Scale-out plan: at each target (in R = original risk) book a % of the ORIGINAL position
+# and move the stop to `sl` R (0 = breakeven = entry price, -1 = the original stop).
+# Whatever is left after the last target is a runner with no target (scale_hold_rest):
+# it closes only at its stop, the end of day, a manual close, the kill switch or a daily limit.
+DEFAULT_SCALE_PLAN = [
+    {"r": 1.0, "pct": 50, "sl": 0.0},     # 1:1   -> book 50%, SL breakeven, next target 1:1.5
+    {"r": 1.5, "pct": 25, "sl": 1.0},     # 1:1.5 -> book 25%, SL 1R,        next target 1:2
+    {"r": 2.0, "pct": 15, "sl": 0.0},     # 1:2   -> book 15%, SL breakeven, 10% runner, no target
+]
+
 NY = ZoneInfo("America/New_York")
 
 
@@ -601,8 +611,8 @@ class Engine:
             self._log(st.symbol, ts, "SKIP", f"No SL tier for price {ref:.2f}", replay)
             self._ev("box", b.as_dict(), replay)
             return
-        # with the scale-out ladder the first target is scale_first_r (1:1), not the fixed RR
-        rr = max(0.1, float(s.get("scale_first_r", 1.0))) if self._scaling() else float(s["rr"])
+        # with the scale-out plan the first target is the plan's first rung (1:1), not the fixed RR
+        rr = self._plan()[0]["r"] if self._scaling() else float(s["rr"])
         if b.kind == "high":           # SHORT at box bottom
             side = "SHORT"
             entry = o if mkt else max(b.bottom, o)
@@ -671,18 +681,33 @@ class Engine:
     def _scaling(self) -> bool:
         return bool(self.s.get("scale_out_enabled", False))
 
-    def _book_pcts(self) -> list[float]:
-        raw = self.s.get("scale_book_pcts", "50,50,25")
-        vals = raw if isinstance(raw, list) else str(raw).replace(";", ",").split(",")
-        out = []
-        for v in vals:
+    def _plan(self) -> list[dict]:
+        """The scale-out rungs, cleaned: sorted by target, % of the ORIGINAL shares (the
+        running total never passes 100%), stop always below the target it follows."""
+        raw = self.s.get("scale_plan")
+        if not isinstance(raw, list) or not raw:
+            raw = DEFAULT_SCALE_PLAN
+        rows = []
+        for x in raw:
             try:
-                f = float(v)
-            except (TypeError, ValueError):
+                r, pct, sl = float(x["r"]), float(x["pct"]), float(x.get("sl", 0))
+            except (TypeError, ValueError, KeyError):
                 continue
-            if f > 0:
-                out.append(min(f, 100.0))
-        return out or [50.0]
+            if r > 0 and pct > 0:
+                rows.append((r, pct, sl))
+        out, cum = [], 0.0
+        for r, pct, sl in sorted(rows, key=lambda t: t[0]):
+            pct = min(pct, 100.0 - cum)
+            if pct <= 0:
+                break
+            cum += pct
+            out.append({"r": r, "pct": pct, "cum": cum, "sl": max(-1.0, min(sl, r - 0.01))})
+        return out or [dict(x, cum=sum(y["pct"] for y in DEFAULT_SCALE_PLAN[:i + 1]))
+                       for i, x in enumerate(DEFAULT_SCALE_PLAN)]
+
+    def _runner(self, p) -> bool:
+        """All targets done and the rest is held with no target."""
+        return self._scaling() and p.stage >= len(self._plan())
 
     def _manage(self, st: SymbolState, ts, o, h, l, c, replay, entry_bar: bool):
         p = st.position
@@ -698,7 +723,7 @@ class Engine:
             return
         # target(s): with the ladder, every target hit books part of the position, trails the
         # stop and extends the target; one fast bar can climb several rungs.
-        while st.position is p and ((h >= p.tp) if long else (l <= p.tp)):
+        while st.position is p and not self._runner(p) and ((h >= p.tp) if long else (l <= p.tp)):
             px = max(p.tp, o) if long else min(p.tp, o)
             if not self._scaling():
                 self._exit(st, ts, px, "TP", replay)
@@ -706,20 +731,21 @@ class Engine:
             self._scale(st, ts, px, replay)
 
     def _scale(self, st: SymbolState, ts: int, px: float, replay: bool):
-        """Target `p.rr` (in R) was reached at price px.
-        - book pct% of the shares still open (pcts list, last value repeats)
-        - trail the stop to the previous rung (first rung -> breakeven = entry)
-        - extend the target by scale_step_r
-        Whole shares only: pct% of what is left is rounded down; if that gives 0 shares
-        (e.g. 50% or 25% of 1 share) the whole remainder is booked at this target."""
+        """Target rung `p.stage` of the plan was reached at price px.
+        - book the rung's % of the ORIGINAL shares (running total, rounded down to whole
+          shares, so 50/25/15% of 100 = 50, 25, 15 and 10 stay as the runner)
+        - move the stop to the rung's `sl` (in R; 0 = breakeven)
+        - next target = the next rung; after the last rung the rest is a runner with no
+          target (or, with scale_hold_rest off, everything left is booked here)."""
         s, p = self.s, st.position
         sign = 1 if p.side == "LONG" else -1
-        step = max(0.05, float(s.get("scale_step_r", 0.5)))   # >0 so the target always moves on
-        pcts = self._book_pcts()
-        pct = pcts[min(p.stage, len(pcts) - 1)]
-        n = p.qty_open if pct >= 100 else min(p.qty_open, math.floor(p.qty_open * pct / 100 + 1e-9))
-        if n < 1:                      # a fraction of a share is left -> book it completely
-            n = p.qty_open
+        plan = self._plan()
+        k = p.stage
+        rung = plan[min(k, len(plan) - 1)]
+        last = k >= len(plan) - 1
+        hold = bool(s.get("scale_hold_rest", True))
+        want = p.qty if (last and not hold) else math.floor(p.qty * rung["cum"] / 100 + 1e-9)
+        n = max(0, min(p.qty_open, want - (p.qty - p.qty_open)))   # shares to book at this rung
         hit_r = p.rr
         p.stage += 1
         if n > 0:
@@ -732,18 +758,21 @@ class Engine:
         if p.qty_open <= 0:            # everything booked -> trade done at this rung
             self._exit(st, ts, px, "TP", replay)
             return
-        new_sl_r = 0.0 if p.stage == 1 else max(p.sl_r, hit_r - step)   # breakeven, then previous rung
-        p.sl_r = new_sl_r
-        p.sl = round(p.entry + sign * new_sl_r * p.risk_per_share, 4)
-        p.rr = round(hit_r + step, 4)
-        p.tp = round(p.entry + sign * p.rr * p.risk_per_share, 4)
+        p.sl_r = rung["sl"]
+        p.sl = round(p.entry + sign * p.sl_r * p.risk_per_share, 4)
+        if not last:
+            p.rr = plan[k + 1]["r"]
+            p.tp = round(p.entry + sign * p.rr * p.risk_per_share, 4)
+            nxt = f"TP -> {p.tp:.2f} ({p.rr:g}R)"
+        else:                          # runner: tp/rr keep the last target reached (for display)
+            nxt = "runner: no target, held until its stop, end of day, manual close, kill switch or a day limit"
         if self.store:
             self.store.upsert_trade(p)
         self._ev("trade_update", p.as_dict(), replay)
+        stop_txt = "breakeven" if p.sl_r == 0 else "original stop" if p.sl_r <= -1 else f"{p.sl_r:g}R"
         self._log(st.symbol, ts, "SCALE",
                   f"{p.side} hit {hit_r:g}R: booked {n} @ {px:.2f}, {p.qty_open} left | SL -> {p.sl:.2f} "
-                  f"({'breakeven' if new_sl_r == 0 else f'{new_sl_r:g}R'}) | TP -> {p.tp:.2f} ({p.rr:g}R) "
-                  f"| booked ${p.realized:+.2f}", replay, side=p.side, pnl=p.realized)
+                  f"({stop_txt}) | {nxt} | booked ${p.realized:+.2f}", replay, side=p.side, pnl=p.realized)
 
     def _exit(self, st: SymbolState, ts: int, price: float, reason: str, replay: bool):
         p = st.position
