@@ -1,11 +1,13 @@
 /* EDGE Swing-Wick Screener – dashboard */
 (() => {
 const $ = (s) => document.querySelector(s);
+const esc = (x) => String(x).replace(/[&<>"']/g, ch => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;"}[ch]));
 const $$ = (s) => [...document.querySelectorAll(s)];
 const S = {
   cfg: null, universe: [], sel: null, bars: [], swings: [], boxes: [], trades: [],
   hSwings: [], hBoxes: [], watch: {}, mode: 'live', tradeMode: 'live', period: 'daily', eqPts: new Map(), eqLast: null,
   sound: localStorage.getItem('edge.sound') === '1', logs: [], lastPx: {},
+  secMap: {}, secPending: new Set(), secPerf: null,     // symbol -> sector, lookups in progress, today's sector % 
 };
 const PANEL_IDS = ['watch', 'chart', 'log', 'bottom'];
 const DEFAULT_PANEL_LAYOUT = { watch: 'watch', chart: 'chart', log: 'log', bottom: 'bottom' };
@@ -458,20 +460,46 @@ async function loadChart(sym) {
 }
 
 /* ------------------------------------------------------------ watchlist */
+/* ---------- watchlist grouped by sector (A-Z sectors, A-Z symbols inside) ---------- */
+const SEC_LAST = ['ETFs', 'Other'];                          // always at the bottom
+const secOf = (sym) => S.secMap[sym] || (S.secPending.has(sym) ? 'Identifying…' : 'Other');
+const secFolded = new Set(JSON.parse(localStorage.getItem('edge.secFolded') || '[]'));
+function watchRow(sym) {
+  const w = S.watch[sym] || {};
+  const pos = w.position ? `<span class="badge ${w.position.side}">${w.position.side}</span>` : '';
+  return `<div class="w-row ${sym === S.sel ? 'sel' : ''}" data-sym="${sym}">
+      <span class="sym">${sym}${pos}</span><span>${fmt(w.last)}</span>
+      <span class="${(w.chg || 0) >= 0 ? 'pos' : 'neg'}">${w.last ? ((w.chg >= 0 ? '+' : '') + fmt(w.chg) + '%') : ''}</span>
+      <span>${w.active_boxes || 0}</span><span class="rm" data-rm="${sym}" title="Remove">×</span></div>`;
+}
 function renderWatch() {
   const list = $('#watchList');
   S.universe = [...new Set(S.universe)].sort();          // always A-Z
   $('#wCount').textContent = S.universe.length;
-  list.innerHTML = S.universe.map(sym => {
-    const w = S.watch[sym] || {};
-    const pos = w.position ? `<span class="badge ${w.position.side}">${w.position.side}</span>` : '';
-    return `<div class="w-row ${sym === S.sel ? 'sel' : ''}" data-sym="${sym}">
-      <span class="sym">${sym}${pos}</span><span>${fmt(w.last)}</span>
-      <span class="${(w.chg || 0) >= 0 ? 'pos' : 'neg'}">${w.last ? ((w.chg >= 0 ? '+' : '') + fmt(w.chg) + '%') : ''}</span>
-      <span>${w.active_boxes || 0}</span><span class="rm" data-rm="${sym}" title="Remove">×</span></div>`;
+  const groups = new Map();
+  for (const sym of S.universe) { const g = secOf(sym); if (!groups.has(g)) groups.set(g, []); groups.get(g).push(sym); }
+  const perf = {}; for (const r of (S.secPerf?.sectors || [])) perf[r.sector] = r.chg;
+  // priority: today's strongest sector first (same order as the sector chart), weakest last;
+  // sectors without a figure yet keep A-Z after them; ETFs, Identifying and Other at the bottom
+  const rank = (g) => SEC_LAST.includes(g) || g === 'Identifying…' ? 2 : perf[g] == null ? 1 : 0;
+  const order = [...groups.keys()].sort((a, b) => (rank(a) - rank(b)) || (rank(a) === 0 ? perf[b] - perf[a] : 0) ||
+    (SEC_LAST.indexOf(a) - SEC_LAST.indexOf(b)) || a.localeCompare(b));
+  list.innerHTML = order.map(g => {
+    const syms = groups.get(g), folded = secFolded.has(g), open = syms.filter(x => S.watch[x]?.position).length;
+    const ch = perf[g], chTxt = ch == null ? '' : `<span class="${ch >= 0 ? 'pos' : 'neg'}" title="${esc(g)} today (sector fund)">${ch > 0 ? '+' : ''}${ch.toFixed(2)}%</span>`;
+    return `<div class="sec-group${folded ? ' folded' : ''}" data-sec="${esc(g)}">
+      <div class="sec-ghead" data-secfold="${esc(g)}" title="Click to ${folded ? 'show' : 'hide'} ${esc(g)}"><span class="caret">${folded ? '▸' : '▾'}</span><b>${esc(g)}</b><span class="muted">${syms.length}${open ? ` · ${open} open` : ''}</span>${chTxt}</div>
+      ${folded ? '' : syms.map(watchRow).join('')}</div>`;
   }).join('');
 }
+function setSectors(found) {
+  for (const [k, v] of Object.entries(found || {})) { S.secMap[k] = v; S.secPending.delete(k); }
+  renderWatch();
+}
 $('#watchList').addEventListener('click', async (e) => {
+  const fold = e.target.closest('[data-secfold]');
+  if (fold) { const g = fold.dataset.secfold; secFolded.has(g) ? secFolded.delete(g) : secFolded.add(g);
+    localStorage.setItem('edge.secFolded', JSON.stringify([...secFolded])); renderWatch(); return; }
   const rm = e.target.dataset.rm;
   if (rm) { e.stopPropagation(); await setUniverse(S.universe.filter(s => s !== rm)); return; }
   const row = e.target.closest('.w-row'); if (row) loadChart(row.dataset.sym);
@@ -484,13 +512,19 @@ $('#addForm').addEventListener('submit', async (e) => {
   if (fresh.length) await setUniverse([...S.universe, ...fresh]);
   if (dup.length) {
     toast('Already in the universe', dup.join(', ') + (dup.length > 1 ? ' are' : ' is') + ' already there');
+    let unfold = false; dup.forEach(x => { if (secFolded.delete(secOf(x))) unfold = true; });
+    if (unfold) { localStorage.setItem('edge.secFolded', JSON.stringify([...secFolded])); renderWatch(); }
     dup.forEach((x, i) => { const row = document.querySelector(`.w-row[data-sym="${x}"]`); if (!row) return;
       if (!i) row.scrollIntoView({ block: 'center', behavior: 'smooth' });
       row.classList.remove('dup-flash'); void row.offsetWidth; row.classList.add('dup-flash'); });
   }
 });
 async function setUniverse(list) {
+  for (const x of list) if (!S.secMap[x]) S.secPending.add(x);   // placed instantly if the map knows it
+  S.universe = [...new Set(list)].sort(); renderWatch();
   const r = await post('/api/universe', { symbols: list });
+  for (const [k, v] of Object.entries(r.sectors || {})) S.secMap[k] = v;
+  for (const x of r.universe) if (S.secMap[x] || !(r.pending || []).includes(x)) S.secPending.delete(x);
   S.universe = [...r.universe].sort(); renderWatch();
   if (!S.universe.includes(S.sel) && S.universe.length) loadChart(S.universe[0]);
 }
@@ -836,14 +870,34 @@ document.addEventListener('click', (e) => {
   if (d.addtier) { const arr = S.cfg.strategy[d.addtier]; const last = arr[arr.length - 1] || { max_price: 0 };
     arr.push(d.addtier === 'wick_tiers' ? { min_price: last.max_price, max_price: last.max_price + 200, max_wick: 3 } : { min_price: last.max_price, max_price: last.max_price + 200, offset: 3 }); renderSettings(); }
 });
+/* unsaved-changes guard: any edit in Strategy Settings marks the form dirty until it is saved */
+let cfgDirty = false;
+function setDirty(on) {
+  cfgDirty = on;
+  const m = $('#saveMsg'), b = $('#saveCfg');
+  b.classList.toggle('dirty', on);
+  if (on) { m.textContent = '● Unsaved changes: click "Save & restart engine" to apply them.'; m.className = 'sm-t warn-t'; }
+}
+$('#tab-settings').addEventListener('input', (e) => { if (e.target.closest('.set-card')) setDirty(true); });
+$('#tab-settings').addEventListener('click', (e) => {
+  if (e.target.closest('[data-del],[data-addtier],[data-plandel],#planAdd,#planReset')) setDirty(true);
+});
+window.addEventListener('beforeunload', (e) => { if (cfgDirty) { e.preventDefault(); e.returnValue = ''; } });
 $('#saveCfg').onclick = async () => {
   const s = {};
   for (const f of FIELDS) { const el = $('#s_' + f); if (!el) continue;
     s[f] = el.type === 'checkbox' ? el.checked : (el.type === 'number' ? parseFloat(el.value) : el.value); }
   s.wick_tiers = S.cfg.strategy.wick_tiers; s.sl_tiers = S.cfg.strategy.sl_tiers;
   s.scale_plan = planRows().filter(x => x.r > 0 && x.pct > 0).map(x => ({ r: +x.r, pct: +x.pct, sl: isNaN(x.sl) ? 0 : +x.sl })).sort((a, b) => a.r - b.r);
-  S.cfg = await post('/api/config', { strategy: s, restart: true });
-  $('#saveMsg').textContent = 'Saved ✓ engine restarting & re-processing today’s data…'; renderSettings();
+  let saved;
+  try { saved = await post('/api/config', { strategy: s, restart: true }); }
+  catch (err) { $('#saveMsg').textContent = '✗ Not saved: ' + (err.message || err); $('#saveMsg').className = 'sm-t neg'; return; }
+  // check the server really stored every value (an older running server may not know new settings)
+  const miss = Object.keys(s).filter(k => JSON.stringify(saved.strategy[k]) !== JSON.stringify(s[k]));
+  S.cfg = saved; setDirty(false); renderSettings();
+  const m = $('#saveMsg');
+  if (miss.length) { m.className = 'sm-t warn-t'; m.textContent = `⚠ The running server did not keep: ${miss.join(', ')}. Restart the screener (run_windows.bat) so it runs the current version, then save again.`; }
+  else { m.className = 'muted sm-t'; m.textContent = `Saved ✓ ${new Date().toLocaleTimeString()}: engine restarting & re-processing today’s data. These settings stay until you save new ones.`; }
 };
 $('#feedLive').onclick = async () => { const r = await post('/api/feed', { mode: 'live' }); if (!r.ok) toast('Live feed unavailable', r.msg); };
 $('#feedSim').onclick = () => post('/api/feed', { mode: 'sim' });
@@ -873,6 +927,7 @@ function handle(msg) {
   switch (msg.type) {
     case 'status': onStatus(d); break;
     case 'resync': init(true); break;
+    case 'sectors': setSectors(d); break;
     case 'tick': {
       updateWatch(d.watch); setDay(d.day);
       const f = $('#optLive').checked ? d.forming[S.sel] : null;
@@ -938,12 +993,15 @@ function connect() {
 async function init(soft) {
   const st = await api('/api/state');
   const prevTM = S.tradeMode;
-  S.cfg = st.config; S.universe = st.universe; S.tradeMode = st.trade_mode || 'sim';
+  // while Strategy Settings has unsaved edits, keep them: only the rest of the page refreshes
+  S.cfg = cfgDirty && S.cfg ? { ...st.config, strategy: S.cfg.strategy } : st.config;
+  S.universe = st.universe; S.tradeMode = st.trade_mode || 'sim';
   if (soft && prevTM && prevTM !== S.tradeMode) { S.mode = S.tradeMode; $('#modeSel').value = S.mode; }
   $('#feedInfo').textContent = `${st.has_key ? 'Databento key ✓' : 'No Databento key – simulator'} · ${st.dataset} · ${st.schema} · ${S.cfg.strategy.timeframe_min}m Swing indicator (${S.cfg.strategy.swing_left}/${S.cfg.strategy.swing_right}) · ${({ swing_next: 'candle-after-swing (hindsight)', market_next: 'next-candle-open', next_candle: 'next-candle touch' })[S.cfg.strategy.entry_mode] || 'first-touch'} entry · RR 1:${S.cfg.strategy.rr}`;
   $('#feedDesc').innerHTML = `Current: <b>${st.feed_mode.toUpperCase()}</b><br>Dataset ${st.dataset} (${st.schema})${st.has_key ? '' : '<br><span class="neg">Add DATABENTO_API_KEY in .env for live data</span>'}`;
   if (!soft) { S.mode = S.tradeMode; $('#modeSel').value = S.mode; }
-  onStatus(st.status); updateWatch(st.watch); setDay(st.day); renderSettings();
+  onStatus(st.status); updateWatch(st.watch); setDay(st.day);
+  if (!cfgDirty) renderSettings();
   if (!S.sel || !S.universe.includes(S.sel)) S.sel = S.universe[0];
   if (S.sel) await loadChart(S.sel);
   S.logs = (await api('/api/signals?limit=300&mode=' + S.tradeMode)); renderLog();
@@ -957,10 +1015,15 @@ const THEMES = $$('#themeSel option').map(o => o.value);
 const savedTheme = localStorage.getItem('edge.theme2');
 setTheme(THEMES.includes(savedTheme) ? savedTheme : 'light');
 setSoundBtn();
+async function loadSectorMap() {
+  try { const r = await api('/api/sector_map'); S.secMap = r.map || {}; (r.pending || []).forEach(x => S.secPending.add(x)); }
+  catch (e) { console.warn('sector map', e); }
+  renderWatch();
+}
+loadSectorMap();
 init(false).then(connect);
 
 // ---------- sector performance (Finviz-style 1 day performance) ----------
-const esc = (x) => String(x).replace(/[&<>"']/g, ch => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;"}[ch]));
 function niceStep(max) {
   const raw = max / 5, p = Math.pow(10, Math.floor(Math.log10(raw)));
   return [1, 2, 2.5, 5, 10].map(m => m * p).find(v => v >= raw) || raw;
@@ -1016,7 +1079,7 @@ function renderSectors(d) {
 let secLast = null;
 async function loadSectors() {
   if (document.hidden && secLast) return;          // no requests while the tab is in the background
-  try { secLast = await api('/api/sectors'); }
+  try { secLast = await api('/api/sectors'); S.secPerf = secLast; renderWatch(); }
   catch (e) {
     const m = String(e.message || e);
     // 404 = the page is newer than the running server: it has to be restarted once

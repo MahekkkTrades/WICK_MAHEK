@@ -86,6 +86,7 @@ class Hub:
     def __init__(self):
         self.store = Store(ROOT / "data" / "trades.db")
         self.cfg = load_cfg(self.store)
+        sectors.init_sectors(self.store)
         self.key = os.getenv("DATABENTO_API_KEY", "").strip()
         self.dataset = os.getenv("DATABENTO_DATASET", "XNAS.ITCH").strip()
         self.schema = os.getenv("DATABENTO_SCHEMA", "ohlcv-1s").strip()
@@ -371,6 +372,15 @@ def state():
     }
 
 
+@app.get("/api/sector_map")
+def sector_map():
+    """Every symbol -> sector the screener knows (built-in S&P 1500 map + earlier lookups).
+    The page loads it once, so a newly added symbol is placed in its sector instantly."""
+    syms = hub.cfg["universe"]
+    pending = sectors.resolve(syms, lambda found: hub.emit("sectors", found))
+    return {"map": sectors.full_map(), "pending": pending}
+
+
 @app.get("/api/sectors")
 def sector_performance():
     """Today's % change of the 11 sectors (SPDR sector ETFs), best first."""
@@ -397,7 +407,9 @@ def set_universe(payload: dict = Body(...)):
         hub.feed.set_symbols(syms)
     else:
         threading.Thread(target=hub.start_feed, daemon=True).start()  # resubscribe + replay today
-    return {"universe": syms}
+    # sectors: known ones come back now; unknown ones are looked up and pushed when found
+    pending = sectors.resolve(syms, lambda found: hub.emit("sectors", found))
+    return {"universe": syms, "sectors": sectors.known(syms), "pending": pending}
 
 
 @app.get("/api/config")

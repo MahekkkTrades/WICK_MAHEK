@@ -127,3 +127,112 @@ def performance(force: bool = False) -> dict:
             _cache["t"] = time.time() - TTL + 15
             return {**_cache["data"], "stale": True}
         return data
+
+
+# ====================================================================== symbol -> sector
+# Built-in map (app/sector_map.json, ~1,500 symbols): every S&P 500 / 400 / 600 company with
+# its official GICS sector (the same classification as the SPDR sector funds above), named
+# like Finviz. Lookups are a dictionary read: instant. A symbol outside the map is looked up
+# once on Yahoo Finance (about a second) and remembered in the database ("sector_cache").
+from pathlib import Path as _Path
+
+GICS_TO_NAME = {
+    "Information Technology": "Technology", "Financials": "Financial", "Health Care": "Healthcare",
+    "Consumer Discretionary": "Consumer Cyclical", "Consumer Staples": "Consumer Defensive",
+    "Communication Services": "Communication Services", "Industrials": "Industrials",
+    "Energy": "Energy", "Materials": "Basic Materials", "Real Estate": "Real Estate",
+    "Utilities": "Utilities",
+}
+YAHOO_TO_NAME = {
+    "Technology": "Technology", "Financial Services": "Financial", "Healthcare": "Healthcare",
+    "Consumer Cyclical": "Consumer Cyclical", "Consumer Defensive": "Consumer Defensive",
+    "Communication Services": "Communication Services", "Industrials": "Industrials",
+    "Energy": "Energy", "Basic Materials": "Basic Materials", "Real Estate": "Real Estate",
+    "Utilities": "Utilities",
+}
+OTHER = "Other"          # not a listed stock / no sector found
+FUNDS = "ETFs"
+
+_MAP: dict[str, str] = json.loads(_Path(__file__).with_name("sector_map.json").read_text(encoding="utf-8"))
+_found: dict[str, str] = {}          # runtime lookups, saved in the database
+_pending: set[str] = set()
+_store = None
+_slock = threading.Lock()
+
+
+def init_sectors(store):
+    """Load the symbols looked up earlier (kept in the database across restarts)."""
+    global _store
+    _store = store
+    try:
+        _found.update(json.loads(store.get_kv("sector_cache") or "{}"))
+    except Exception as e:
+        log.warning("sector cache not loaded: %s", e)
+
+
+def sector_of(sym: str) -> str | None:
+    sym = sym.upper()
+    return _MAP.get(sym) or _found.get(sym)
+
+
+def known(syms) -> dict:
+    """{symbol: sector} for every symbol whose sector is already known (no network)."""
+    return {x: sec for x in syms if (sec := sector_of(x))}
+
+
+def full_map() -> dict:
+    return {**_MAP, **_found}
+
+
+def _yahoo_sector(sym: str) -> str:
+    q = sym.replace(".", "-")                      # BRK.B -> BRK-B on Yahoo
+    url = (f"https://query2.finance.yahoo.com/v1/finance/search?q={q}"
+           "&quotesCount=6&newsCount=0&listsCount=0")
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=8) as r:
+        d = json.load(r)
+    for x in d.get("quotes") or []:
+        if (x.get("symbol") or "").upper() in (sym, q):
+            if x.get("quoteType") == "ETF":
+                return FUNDS
+            return YAHOO_TO_NAME.get(x.get("sector") or "", OTHER)
+    return OTHER
+
+
+def resolve(syms, on_done) -> list[str]:
+    """Look up unknown symbols in the background; on_done({sym: sector}) when finished.
+    Returns the symbols being looked up."""
+    with _slock:
+        todo = [x.upper() for x in syms if not sector_of(x) and x.upper() not in _pending]
+        _pending.update(todo)
+    if not todo:
+        return []
+
+    def run():
+        res = {}
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            for sym, sec in zip(todo, ex.map(_safe_sector, todo)):
+                res[sym] = sec
+        with _slock:
+            for sym, sec in res.items():
+                _pending.discard(sym)
+                if sec:                            # None = network error: try again next time
+                    _found[sym] = sec
+            snapshot = json.dumps(_found)
+        if _store is not None:
+            try:
+                _store.set_kv("sector_cache", snapshot)
+            except Exception as e:
+                log.warning("sector cache not saved: %s", e)
+        on_done({k: v or OTHER for k, v in res.items()})
+
+    threading.Thread(target=run, daemon=True).start()
+    return todo
+
+
+def _safe_sector(sym: str):
+    try:
+        return _yahoo_sector(sym)
+    except Exception as e:
+        log.warning("sector lookup for %s failed: %s", sym, e)
+        return None
