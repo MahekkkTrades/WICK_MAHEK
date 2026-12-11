@@ -1023,9 +1023,12 @@ const savedTheme = localStorage.getItem('edge.theme2');
 setTheme(THEMES.includes(savedTheme) ? savedTheme : 'light');
 setSoundBtn();
 async function loadSectorMap() {
-  try { const r = await api('/api/sector_map'); S.secMap = r.map || {}; (r.pending || []).forEach(x => S.secPending.add(x)); }
-  catch (e) { console.warn('sector map', e); }
-  renderWatch();
+  // 1) built-in map (~1,500 US stocks) straight from the page files: instant, needs nothing from the server
+  try { S.secMap = { ...(await api('/static/sector_map.json')), ...S.secMap }; renderWatch(); }
+  catch (e) { console.warn('built-in sector map', e); }
+  // 2) symbols the server looked up earlier (outside the built-in map) + lookups for new ones
+  try { const r = await api('/api/sector_map'); Object.assign(S.secMap, r.map || {}); (r.pending || []).forEach(x => S.secPending.add(x)); renderWatch(); }
+  catch (e) { /* an older running server has no lookup service yet: the built-in map still groups everything it knows */ }
 }
 loadSectorMap();
 init(false).then(connect);

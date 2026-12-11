@@ -130,7 +130,7 @@ def performance(force: bool = False) -> dict:
 
 
 # ====================================================================== symbol -> sector
-# Built-in map (app/sector_map.json, ~1,500 symbols): every S&P 500 / 400 / 600 company with
+# Built-in map (static/sector_map.json, ~1,500 symbols): every S&P 500 / 400 / 600 company with
 # its official GICS sector (the same classification as the SPDR sector funds above), named
 # like Finviz. Lookups are a dictionary read: instant. A symbol outside the map is looked up
 # once on Yahoo Finance (about a second) and remembered in the database ("sector_cache").
@@ -153,7 +153,8 @@ YAHOO_TO_NAME = {
 OTHER = "Other"          # not a listed stock / no sector found
 FUNDS = "ETFs"
 
-_MAP: dict[str, str] = json.loads(_Path(__file__).with_name("sector_map.json").read_text(encoding="utf-8"))
+# kept with the page files: the browser loads it directly, so grouping works with any server version
+_MAP: dict[str, str] = json.loads((_Path(__file__).resolve().parent.parent / "static" / "sector_map.json").read_text(encoding="utf-8"))
 _found: dict[str, str] = {}          # runtime lookups, saved in the database
 _pending: set[str] = set()
 _store = None
