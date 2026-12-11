@@ -478,6 +478,13 @@ function renderWatch() {
   $('#wCount').textContent = S.universe.length;
   const groups = new Map();
   for (const sym of S.universe) { const g = secOf(sym); if (!groups.has(g)) groups.set(g, []); groups.get(g).push(sym); }
+  // inside a sector: highest % change today first; symbols without a price yet go last (A-Z)
+  const chgOf = (x) => { const w = S.watch[x]; return w && w.last != null && w.chg != null ? +w.chg : null; };
+  for (const syms of groups.values()) syms.sort((a, b) => {
+    const ca = chgOf(a), cb = chgOf(b);
+    if (ca == null || cb == null) return (ca == null) - (cb == null) || a.localeCompare(b);
+    return cb - ca || a.localeCompare(b);
+  });
   const perf = {}; for (const r of (S.secPerf?.sectors || [])) perf[r.sector] = r.chg;
   // priority: today's strongest sector first (same order as the sector chart), weakest last;
   // sectors without a figure yet keep A-Z after them; ETFs, Identifying and Other at the bottom
@@ -488,7 +495,7 @@ function renderWatch() {
     const syms = groups.get(g), folded = secFolded.has(g), open = syms.filter(x => S.watch[x]?.position).length;
     const ch = perf[g], chTxt = ch == null ? '' : `<span class="${ch >= 0 ? 'pos' : 'neg'}" title="${esc(g)} today (sector fund)">${ch > 0 ? '+' : ''}${ch.toFixed(2)}%</span>`;
     return `<div class="sec-group${folded ? ' folded' : ''}" data-sec="${esc(g)}">
-      <div class="sec-ghead" data-secfold="${esc(g)}" title="Click to ${folded ? 'show' : 'hide'} ${esc(g)}"><span class="caret">${folded ? '▸' : '▾'}</span><b>${esc(g)}</b><span class="muted">${syms.length}${open ? ` · ${open} open` : ''}</span>${chTxt}</div>
+      <div class="sec-ghead${ch == null ? '' : ch >= 0 ? ' up' : ' dn'}" data-secfold="${esc(g)}" title="Click to ${folded ? 'show' : 'hide'} ${esc(g)}"><span class="caret">${folded ? '▸' : '▾'}</span><b>${esc(g)}</b><span class="muted">${syms.length}${open ? ` · ${open} open` : ''}</span>${chTxt}</div>
       ${folded ? '' : syms.map(watchRow).join('')}</div>`;
   }).join('');
 }

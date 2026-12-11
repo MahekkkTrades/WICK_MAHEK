@@ -352,10 +352,18 @@ html { --pre-bg: rgba(140,105,70,.30); --post-bg: rgba(90,90,150,.16); }
 #saveCfg.dirty { box-shadow: 0 0 0 2px #f59e0b; }
 
 /* watchlist sector groups */
-.sec-ghead { display: flex; align-items: center; gap: 6px; padding: 5px 12px 4px; font-size: 11px; cursor: pointer; user-select: none;
-  position: sticky; top: 0; z-index: 1; background: var(--panel); border-bottom: 1px solid var(--panel-b); border-top: 1px solid var(--panel-b); }
-.sec-ghead b { font-family: Inter, sans-serif; letter-spacing: .02em; }
-.sec-ghead .caret { width: 10px; color: var(--muted); }
-.sec-ghead > span:last-child { margin-left: auto; font-family: "JetBrains Mono", Consolas, monospace; font-weight: 700; }
+.sec-ghead { display: flex; align-items: center; gap: 6px; padding: 6px 10px 6px 8px; font-size: 11.5px; cursor: pointer; user-select: none;
+  position: sticky; top: 0; z-index: 1; color: var(--text);
+  background: color-mix(in srgb, var(--accent) 16%, var(--panel));
+  border-left: 4px solid var(--accent); border-top: 1px solid color-mix(in srgb, var(--accent) 35%, var(--panel-b));
+  border-bottom: 1px solid color-mix(in srgb, var(--accent) 35%, var(--panel-b)); }
+.sec-ghead.up { background: color-mix(in srgb, var(--up) 16%, var(--panel)); border-left-color: var(--up);
+  border-top-color: color-mix(in srgb, var(--up) 35%, var(--panel-b)); border-bottom-color: color-mix(in srgb, var(--up) 35%, var(--panel-b)); }
+.sec-ghead.dn { background: color-mix(in srgb, var(--down) 16%, var(--panel)); border-left-color: var(--down);
+  border-top-color: color-mix(in srgb, var(--down) 35%, var(--panel-b)); border-bottom-color: color-mix(in srgb, var(--down) 35%, var(--panel-b)); }
+.sec-ghead b { font-family: Inter, sans-serif; font-weight: 800; letter-spacing: .04em; text-transform: uppercase; font-size: 11px; }
+.sec-ghead .caret { width: 10px; color: var(--text); opacity: .7; }
+.sec-ghead .muted { color: var(--text); opacity: .65; }
+.sec-ghead > span:last-child { margin-left: auto; font-family: "JetBrains Mono", Consolas, monospace; font-weight: 800; }
 .sec-ghead .muted:last-child { font-weight: 400; }
-.sec-ghead:hover { background: color-mix(in srgb, var(--accent) 8%, var(--panel)); }
+.sec-ghead:hover { filter: brightness(.96); }
