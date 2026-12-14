@@ -80,14 +80,25 @@ def _expiry_dt(d) -> datetime:
     return datetime(d.year, d.month, d.day, 16, 0, tzinfo=NY)
 
 
-def _definitions(client, day: str):
+def available_end(client) -> datetime:
+    """Latest moment Databento has SPX option quotes for (historical data runs some minutes behind)."""
+    r = client.metadata.get_dataset_range(dataset=DATASET)
+    e = (r.get("schema", {}).get("cbbo-1m") or r)["end"]
+    import pandas as pd
+    return pd.Timestamp(e).to_pydatetime()      # e.g. '2026-12-14T14:30:00.000000000Z' (UTC)
+
+
+def _definitions(client, day: str, until: datetime | None = None):
     """All SPXW option contracts listed on `day` (cached for the day)."""
     if _defs["day"] == day and _defs["rows"] is not None:
         return _defs["rows"]
-    d0 = datetime.fromisoformat(day)
+    d0 = datetime.fromisoformat(day).replace(tzinfo=NY)
+    end = d0 + timedelta(days=1)
+    if until is not None and until < end:
+        end = until          # today: only up to what Databento has published so far
     df = client.timeseries.get_range(dataset=DATASET, schema="definition", symbols=["SPXW.OPT"],
-                                     stype_in="parent", start=d0.strftime("%Y-%m-%d"),
-                                     end=(d0 + timedelta(days=1)).strftime("%Y-%m-%d")).to_df()
+                                     stype_in="parent", start=d0.date().isoformat(),
+                                     end=end.isoformat()).to_df()
     df = df.drop_duplicates("instrument_id", keep="last")
     rows = [(str(r.raw_symbol), r.expiration.date(), float(r.strike_price), str(r.instrument_class))
             for r in df.itertuples()]
@@ -169,7 +180,7 @@ def _expiry_iv(chain: dict, quotes: dict, T: float) -> dict | None:
 def compute(client, at: datetime, guess: float | None = None, _retry: bool = True) -> dict:
     """SPX ATM implied volatility at time `at` (ET aware)."""
     day = at.astimezone(NY).strftime("%Y-%m-%d")
-    defs = _definitions(client, day)
+    defs = _definitions(client, day, until=at + timedelta(minutes=1))
     expiries = sorted({e for _, e, _, _ in defs})
     mins = {e: (_expiry_dt(e) - at).total_seconds() / 60 for e in expiries}
     live = [e for e in expiries if mins[e] > 60]                          # > 1 hour left
@@ -244,7 +255,8 @@ class SpxIV:
         h = self.state["history"]
         days = sorted(h)[-60:]
         return {"now": self.state["now"], "history": [h[d] for d in days],
-                "error": self.state["error"], "busy": self.state["busy"], "has_key": bool(self.key)}
+                "error": self.state["error"], "busy": self.state["busy"], "has_key": bool(self.key),
+                "note": self.state.get("note")}
 
     def _save(self):
         h = self.state["history"]
@@ -283,24 +295,32 @@ class SpxIV:
         try:
             client = self._client()
             now = datetime.now(NY)
+            avail = available_end(client).astimezone(NY)     # data runs ~15-30 min behind
             h = self.state["history"]
+            self.state["note"] = None
             for d in self._sessions(backfill):
                 ds = d.isoformat()
                 close = datetime(d.year, d.month, d.day, 15, 59, tzinfo=NY)
-                if ds in h or close > now - timedelta(minutes=20):
+                if ds in h or close > avail:
                     continue      # already stored, or that close is not in the data yet
                 try:
                     h[ds] = compute(client, close, guess=self._guess(ds))
                 except Exception as e:
                     log.info("SPX IV %s skipped: %s", ds, e)
-            open_ = now.replace(hour=9, minute=45, second=0, microsecond=0)
-            if now.weekday() < 5 and open_ <= now <= now.replace(hour=16, minute=0):
-                at = (now - timedelta(minutes=2)).replace(second=0, microsecond=0)
-                try:
-                    self.state["now"] = compute(client, at, guess=self._guess())
-                except Exception as e:
-                    log.info("SPX IV now skipped: %s", e)
-            elif h:
+            first = now.replace(hour=9, minute=35, second=0, microsecond=0)
+            at = min(now, avail, now.replace(hour=16, minute=0, second=0, microsecond=0)).replace(second=0, microsecond=0)
+            done = False
+            if now.weekday() < 5 and now >= first:
+                if at >= first:
+                    try:
+                        self.state["now"] = compute(client, at, guess=self._guess())
+                        done = True
+                    except Exception as e:
+                        log.info("SPX IV now skipped: %s", e)
+                else:
+                    self.state["note"] = (f"today's option data not published yet (Databento has it up to "
+                                          f"{avail:%H:%M} ET); showing the last close")
+            if not done and h and (not self.state["now"] or self.state["now"]["day"] < now.date().isoformat()):
                 self.state["now"] = h[max(h)]
             self.state["error"] = None
             self._save()

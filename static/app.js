@@ -1099,7 +1099,8 @@ function renderIV(d) {
   const prev = [...hist].reverse().find(h => h.day < now.day);
   const ch = prev ? now.iv30 - prev.iv30 : null;
   const live = !hist.some(h => h.at === now.at);
-  $('#ivAt').textContent = (live ? 'live · ' : 'close · ') + now.at.slice(5, 10) + ' ' + now.at.slice(11, 16) + ' ET' + (d.busy ? ' · updating…' : '');
+  $('#ivAt').textContent = (live ? 'as of ' : 'close · ') + now.at.slice(5, 10) + ' ' + now.at.slice(11, 16) + ' ET' + (d.note ? ' · today pending' : '') + (d.busy ? ' · updating…' : '');
+  $('#ivAt').title = d.note || (live ? 'Databento publishes SPX option quotes about 15–30 minutes behind; this is the latest available minute.' : 'Value at that day\'s close');
   $('#ivNow').textContent = now.iv30.toFixed(2) + '%';
   $('#ivChg').innerHTML = ch == null ? '' : `<span class="${ch > 0 ? 'neg' : ch < 0 ? 'pos' : ''}">${ch > 0 ? '▲ +' : ch < 0 ? '▼ ' : ''}${ch.toFixed(2)}</span> vs ${prev.day.slice(5)}`;
   $('#ivMove').textContent = fmt(now.move_day, 1);
@@ -1112,9 +1113,12 @@ function renderIV(d) {
   $('#ivHist').innerHTML = h.length ? h.map(x => `<i style="height:${18 + 82 * (hi > lo ? (x.iv30 - lo) / (hi - lo) : .5)}%" title="${x.day}: 30-day IV ${x.iv30}% · SPX ${x.spx} · move ±${x.move_day}"></i>`).join('')
     + `<span class="iv-rng">${lo.toFixed(1)}–${hi.toFixed(1)}% · last ${h.length} closes</span>` : '';
 }
-const loadIV = () => api('/api/spx_iv').then(renderIV).catch(() => { $('#ivAt').textContent = 'restart the screener to enable'; });
-$('#ivRefresh').onclick = () => { $('#ivAt').textContent = 'calculating…'; post('/api/spx_iv/refresh', {}).catch(() => {}); };
+const ivOld = () => { $('#ivAt').innerHTML = '<b class="neg">restart needed</b>'; $('#ivAt').title = 'The running screener is older than this page. Close it and start run_windows.bat again to turn on the SPX IV.'; };   // server older than this page
+const loadIV = () => api('/api/spx_iv').then(renderIV).catch(ivOld);
+$('#ivRefresh').onclick = () => { $('#ivAt').textContent = 'calculating…';
+  post('/api/spx_iv/refresh', {}).then(() => setTimeout(loadIV, 20000)).catch(ivOld); };
 loadIV();
+setInterval(loadIV, 5 * 60 * 1000);   // picks up new values (and a restarted server) without reloading the page
 init(false).then(connect);
 
 // ---------- sector performance (Finviz-style 1 day performance) ----------
