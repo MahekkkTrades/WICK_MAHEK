@@ -71,6 +71,9 @@ from zoneinfo import ZoneInfo
 # and move the stop to `sl` R (0 = breakeven = entry price, -1 = the original stop).
 # Whatever is left after the last target is a runner with no target (scale_hold_rest):
 # it closes only at its stop, the end of day, a manual close, the kill switch or a daily limit.
+# Runner trailing stop (runner_trail_enabled, runner_trail_step_r = 0.5): every further step the
+# runner gains past the last target moves its stop up one step behind it, e.g. last target 2R:
+# 2.5R reached -> SL 2R, 3R -> SL 2.5R, 3.5R -> SL 3R ... The stop never moves back.
 DEFAULT_SCALE_PLAN = [
     {"r": 1.0, "pct": 50, "sl": 0.0},     # 1:1   -> book 50%, SL breakeven, next target 1:1.5
     {"r": 1.5, "pct": 25, "sl": 1.0},     # 1:1.5 -> book 25%, SL 1R,        next target 1:2
@@ -729,6 +732,35 @@ class Engine:
                 self._exit(st, ts, px, "TP", replay)
                 return
             self._scale(st, ts, px, replay)
+        if st.position is p and self._runner(p):
+            self._trail_runner(st, ts, h if long else l, replay)
+
+    def _trail_runner(self, st: SymbolState, ts: int, best: float, replay: bool):
+        """Runner trailing stop: `best` = this bar's high (long) / low (short). The stop is checked
+        before this runs, so a raised stop applies from the next bar (no same-bar guessing)."""
+        s, p = self.s, st.position
+        if not s.get("runner_trail_enabled", True) or not p.risk_per_share:
+            return
+        step = max(0.05, float(s.get("runner_trail_step_r", 0.5) or 0.5))
+        base = self._plan()[-1]["r"]
+        sign = 1 if p.side == "LONG" else -1
+        reached = (best - p.entry) * sign / p.risk_per_share
+        n = math.floor((reached - base) / step + 1e-9)       # full steps gained past the last target
+        if n < 1:
+            return
+        new_r = round(base + (n - 1) * step, 4)
+        if new_r <= p.sl_r + 1e-9:
+            return
+        p.sl_r = new_r
+        p.sl = round(p.entry + sign * new_r * p.risk_per_share, 4)
+        p.rr = round(base + (n + 1) * step, 4)                # next step that moves the stop again
+        p.tp = round(p.entry + sign * p.rr * p.risk_per_share, 4)
+        if self.store:
+            self.store.upsert_trade(p)
+        self._ev("trade_update", p.as_dict(), replay)
+        self._log(st.symbol, ts, "SCALE",
+                  f"{p.side} runner reached {base + n * step:g}R: SL -> {p.sl:.2f} ({new_r:g}R) | "
+                  f"{p.qty_open} sh | next step {p.rr:g}R @ {p.tp:.2f}", replay, side=p.side, pnl=p.realized)
 
     def _scale(self, st: SymbolState, ts: int, px: float, replay: bool):
         """Target rung `p.stage` of the plan was reached at price px.

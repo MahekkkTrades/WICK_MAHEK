@@ -53,6 +53,11 @@ def stats(trades: list[dict]) -> dict:
         "trail": sum(1 for t in closed if t["reason"] == "TRAIL"),   # stopped by a trailed stop
         "scaled": sum(1 for t in closed if (t.get("stage") or 0) > 0),  # hit at least one ladder target
         "eod": sum(1 for t in closed if t["reason"] in ("EOD", "MANUAL", "DAYLOSS", "DAYPROFIT", "RESTART", "KILL", "DAYTIER")),
+        # shares already sold from trades that are still open (scale-out): real, booked money that
+        # the closed-trade numbers above do not include yet -> net_incl_open = the top-bar "Booked"
+        "open_booked": round(sum(t.get("realized") or 0 for t in trades if t["status"] != "CLOSED"), 2),
+        "net_incl_open": round(gross_w - gross_l + sum(t.get("realized") or 0 for t in trades if t["status"] != "CLOSED"), 2),
+        "hold_min": round(sorted((t["exit_t"] - t["entry_t"]) / 60 for t in closed)[n // 2], 1) if n else None,
         "long": sum(1 for t in closed if t["side"] == "LONG"),
         "short": sum(1 for t in closed if t["side"] == "SHORT"),
     }
@@ -69,7 +74,8 @@ def by_symbol(trades: list[dict]) -> list[dict]:
     g = defaultdict(list)
     for t in trades:
         g[t["symbol"]].append(t)
-    return [{"symbol": k, **stats(v)} for k, v in sorted(g.items())]
+    from .sectors import sector_of
+    return [{"symbol": k, "sector": sector_of(k), **stats(v)} for k, v in sorted(g.items())]
 
 
 def equity(trades: list[dict]) -> list[dict]:

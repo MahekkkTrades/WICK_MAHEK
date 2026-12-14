@@ -367,3 +367,24 @@ html { --pre-bg: rgba(140,105,70,.30); --post-bg: rgba(90,90,150,.16); }
 .sec-ghead > span:last-child { margin-left: auto; font-family: "JetBrains Mono", Consolas, monospace; font-weight: 800; }
 .sec-ghead .muted:last-child { font-weight: 400; }
 .sec-ghead:hover { filter: brightness(.96); }
+
+/* ---- SPX implied volatility card (top of the trade log) */
+.iv-card { border-bottom: 1px solid var(--panel-b); padding: 8px 10px 6px; font-size: 12px; }
+.iv-h { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+.iv-h b { font-size: 12px; letter-spacing: .02em; }
+.iv-h .muted { font-size: 11px; flex: 1; text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.iv-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 10px; }
+.iv-grid .k { color: var(--muted); font-size: 10.5px; text-transform: uppercase; letter-spacing: .04em; }
+.iv-grid .v { font-size: 16px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.iv-grid .d { color: var(--muted); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.iv-hist { position: relative; display: flex; align-items: flex-end; gap: 2px; height: 30px; margin-top: 6px; }
+.iv-hist i { flex: 1; background: var(--accent); opacity: .55; border-radius: 2px 2px 0 0; min-height: 3px; }
+.iv-hist i:last-of-type { opacity: 1; }
+.iv-hist i:hover { opacity: 1; }
+.iv-rng { position: absolute; top: -2px; left: 0; font-size: 10px; color: var(--muted); pointer-events: none; }
+/* ---- sortable tables: click a column name */
+table.grid th.sortable { cursor: pointer; user-select: none; white-space: nowrap; }
+table.grid th.sortable:hover { color: var(--accent); }
+table.grid th[data-dir="desc"]::after { content: " ▼"; font-size: 9px; color: var(--accent); }
+table.grid th[data-dir="asc"]::after { content: " ▲"; font-size: 9px; color: var(--accent); }
+#repTable caption { caption-side: top; text-align: left; padding: 4px 6px 6px; color: var(--muted); font-size: 12px; }

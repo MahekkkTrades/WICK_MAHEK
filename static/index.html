@@ -107,6 +107,17 @@
 
   <!-- Trade log -->
   <aside class="panel log" data-panel="log">
+    <div class="iv-card" id="ivCard" title="SPX at-the-money implied volatility from SPX options (Databento OPRA). Updates every 15 minutes in the session; one value per day at the close.">
+      <div class="iv-h"><b>SPX implied volatility</b><span class="muted" id="ivAt">loading…</span>
+        <button class="icon-btn sm" id="ivRefresh" type="button" title="Recalculate now">&#x21bb;</button></div>
+      <div class="iv-grid">
+        <div><div class="k">30-day IV</div><div class="v" id="ivNow">—</div><div class="d" id="ivChg"></div></div>
+        <div><div class="k">Move today ±</div><div class="v" id="ivMove">—</div><div class="d" id="ivMovePct"></div></div>
+        <div><div class="k">SPX</div><div class="v" id="ivSpx">—</div><div class="d" id="ivWeek"></div></div>
+        <div><div class="k" id="ivFrontK">Nearest expiry</div><div class="v" id="ivFront">—</div><div class="d" id="ivFrontD"></div></div>
+      </div>
+      <div class="iv-hist" id="ivHist"></div>
+    </div>
     <div class="panel-h"><span class="drag-handle" draggable="true" data-panel-drag="log" title="Drag to swap this section">⠿ Trade Log</span>
       <select id="logFilter" class="select sm">
         <option value="all">All</option><option value="trades">Entries/Exits</option><option value="SCALE">Partial bookings</option><option value="BOX">Boxes</option><option value="MISS">Missed (no touch)</option>
@@ -134,7 +145,7 @@
     </nav>
 
     <div class="tab-body" id="tab-trades">
-      <table class="grid"><thead><tr>
+      <table class="grid" id="tradeTable"><thead><tr>
         <th>Entry time (ET)</th><th>Symbol</th><th>Side</th><th>Qty</th><th>Entry</th><th>SL</th><th>TP</th><th>Risk/sh</th>
         <th>Exit</th><th>Reason</th><th>Booked</th><th>P&amp;L</th><th>R</th><th></th></tr></thead>
         <tbody id="tradeRows"></tbody></table>
@@ -219,6 +230,8 @@
           <div class="plan-btns"><button class="btn ghost sm" type="button" id="planAdd">+ target</button>
             <button class="btn ghost sm" type="button" id="planReset" title="1R 50% SL breakeven · 1.5R 25% SL 1R · 2R 15% SL breakeven · 10% runner">Default plan</button></div>
           <label class="chk"><input type="checkbox" id="s_scale_hold_rest" /> Hold what is left after the last target with no target (closes at its stop, end of day, manual close, kill switch or a day limit)</label>
+          <label class="chk"><input type="checkbox" id="s_runner_trail_enabled" /> Trail the runner's stop</label>
+          <label>Trail step (R)<input type="number" id="s_runner_trail_step_r" step="0.25" min="0.1" title="Each time the runner gains this much more, its stop moves up by the same amount. 0.5 with a last target of 2R: 2.5R -> SL 2R, 3R -> SL 2.5R ..." /></label>
           <div class="muted sm-t" id="scaleHint"></div>
         </div>
         <div class="set-card">

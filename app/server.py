@@ -17,6 +17,7 @@ from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, Res
 from fastapi.staticfiles import StaticFiles
 
 from . import reports, sectors
+from .spx_iv import SpxIV
 from .feeds import DatabentoFeed, SimFeed, YahooLiveFeed, run_backtest
 from .store import Store
 from .strategy import DEFAULT_SCALE_PLAN, Engine, NY, settle_trade, _hm
@@ -48,6 +49,8 @@ def load_cfg(store: Store | None = None) -> dict:
     if not isinstance(s.get("scale_plan"), list) or not s["scale_plan"]:
         s["scale_plan"] = [dict(x) for x in DEFAULT_SCALE_PLAN]
     s.setdefault("scale_hold_rest", True)
+    s.setdefault("runner_trail_enabled", True)
+    s.setdefault("runner_trail_step_r", 0.5)
     for old in ("scale_first_r", "scale_step_r", "scale_book_pcts"):   # replaced by scale_plan
         s.pop(old, None)
     # daily limits: stop trading (and flatten) once the day is -$500 or +$3000
@@ -90,6 +93,7 @@ class Hub:
         self.key = os.getenv("DATABENTO_API_KEY", "").strip()
         self.dataset = os.getenv("DATABENTO_DATASET", "XNAS.ITCH").strip()
         self.schema = os.getenv("DATABENTO_SCHEMA", "ohlcv-1s").strip()
+        self.iv = SpxIV(self.store, self.key if self.key.startswith("db-") else "", self.emit)
         self.history_days = int(os.getenv("HISTORY_DAYS", "2") or 0)
         mode = os.getenv("FEED_MODE", "auto").strip().lower()
         if mode == "auto":
@@ -314,6 +318,7 @@ async def lifespan(app: FastAPI):
     hub.queue = asyncio.Queue()
     tasks = [asyncio.create_task(pump()), asyncio.create_task(ticker())]
     hub.start_feed()
+    hub.iv.start()          # SPX implied volatility: daily closes + every 15 min in the session
     yield
     for t in tasks:
         t.cancel()
@@ -379,6 +384,18 @@ def sector_map():
     syms = hub.cfg["universe"]
     pending = sectors.resolve(syms, lambda found: hub.emit("sectors", found))
     return {"map": sectors.full_map(), "pending": pending}
+
+
+@app.get("/api/spx_iv")
+def spx_iv():
+    """SPX at-the-money implied volatility (30-day and nearest expiry), today and recent closes."""
+    return hub.iv.snapshot()
+
+
+@app.post("/api/spx_iv/refresh")
+def spx_iv_refresh():
+    threading.Thread(target=hub.iv.refresh, daemon=True).start()
+    return {"ok": True}
 
 
 @app.get("/api/sectors")
@@ -474,7 +491,10 @@ def signals(limit: int = 300, mode: str | None = None):
 
 @app.get("/api/report")
 def report(mode: str = "live", start: str | None = None, end: str | None = None):
-    return reports.full(hub.store.trades(mode, start, end))
+    out = reports.full(hub.store.trades(mode, start, end))
+    # every day of the book for the day picker (one request instead of two)
+    out["days"] = sorted({d["period"] for d in (reports.grouped(hub.store.trades(mode), "daily") if (start or end) else out["daily"])}, reverse=True)
+    return out
 
 
 @app.get("/api/report.html")

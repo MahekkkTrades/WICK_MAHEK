@@ -138,6 +138,13 @@ const fmt = (v, d = 2) => (v == null || isNaN(v)) ? '—' : Number(v).toFixed(d)
 const isRunner = (t) => { const s = (S.cfg && S.cfg.strategy) || {};
   return !t.exit_t && t.status !== 'CLOSED' && !!s.scale_out_enabled && s.scale_hold_rest !== false &&
     (t.stage || 0) >= (Array.isArray(s.scale_plan) && s.scale_plan.length ? s.scale_plan.length : 3); };
+/* runner trailing stop: the R level that moves its stop next (last target + one step until the first move) */
+const runnerNext = (t) => { const s = (S.cfg && S.cfg.strategy) || {}; if (s.runner_trail_enabled === false) return null;
+  const plan = Array.isArray(s.scale_plan) && s.scale_plan.length ? s.scale_plan : DEFAULT_PLAN;
+  const base = Math.max(...plan.map(x => +x.r)), step = Math.max(0.05, +s.runner_trail_step_r || 0.5);
+  const r = t.rr > base + 1e-9 ? +t.rr : base + step, sign = t.side === 'LONG' ? 1 : -1;
+  return { r: +r.toFixed(2), px: t.entry + sign * r * t.risk_per_share, step }; };
+const runnerTxt = (t) => { const n = runnerNext(t); return n ? `stop trails every ${n.step}R · next ${n.r}R @ ${fmt(n.px)}` : 'no target'; };
 const money = (v) => (v < 0 ? '-$' : '$') + Math.abs(v || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const etFmt = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hour: '2-digit', minute: '2-digit', hour12: false });
 const etFull = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', month: 'short', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
@@ -272,7 +279,7 @@ function setPosition() {
   const last = w.last, per = p.side === 'LONG' ? last - p.entry : p.entry - last, upnl = per * openQ + (p.realized || 0);
   card.classList.remove('hidden');
   card.innerHTML = `<div class="t"><span class="badge ${p.side}">${p.side}</span> ${openQ}${p.stage ? '/' + p.qty : ''} × ${S.sel} @ ${fmt(p.entry)}</div>
-    <div>SL <b class="neg">${fmt(p.sl)}</b>${p.stage ? ` (${p.sl_r === 0 ? 'breakeven' : p.sl_r <= -1 ? 'original stop' : p.sl_r + 'R'})` : ''} · ${isRunner(p) ? '<b class="pos">runner</b> (no target)' : `TP <b class="pos">${fmt(p.tp)}</b> (${p.rr}R)`} · risk ${fmt(p.risk_per_share)}/sh</div>
+    <div>SL <b class="neg">${fmt(p.sl)}</b>${p.stage ? ` (${p.sl_r === 0 ? 'breakeven' : p.sl_r <= -1 ? 'original stop' : p.sl_r + 'R'})` : ''} · ${isRunner(p) ? `<b class="pos">runner</b> (${runnerTxt(p)})` : `TP <b class="pos">${fmt(p.tp)}</b> (${p.rr}R)`} · risk ${fmt(p.risk_per_share)}/sh</div>
     ${p.stage ? `<div>Booked ${p.qty - p.qty_open} sh at ${p.stage} target${p.stage > 1 ? 's' : ''}: <b class="pos">${money(p.realized)}</b></div>` : ''}
     <div>Open P&L <b class="${upnl >= 0 ? 'pos' : 'neg'}">${money(upnl)}</b> (${fmt(per / p.risk_per_share)}R)</div>
     <button class="btn danger sm" style="margin-top:6px" onclick="closePos('${S.sel}')">Close now</button>`;
@@ -429,7 +436,7 @@ function drawLoop() {
       // labels
       const tpY = t.side === 'LONG' ? yt + 12 : yt - 12, slY = t.side === 'LONG' ? ys - 12 : ys + 12;
       const steps = [...(t.fills || '').matchAll(/\(([\d.]+)R\)/g)].map(m => m[1] + 'R ✓');
-      pill((isRunner(t) ? `RUNNER ${t.qty_open} sh · no target` : `TP ${fmt(t.tp)}  +${money(rew$)}  (${t.rr}R)`) + (steps.length ? `   hit: ${steps.join('  ')}` : ''), x1 + 4, tpY, hexA(up, 0.95));
+      pill((isRunner(t) ? `RUNNER ${t.qty_open} sh · ${runnerNext(t) ? 'trail next ' + runnerNext(t).r + 'R' : 'no target'}` : `TP ${fmt(t.tp)}  +${money(rew$)}  (${t.rr}R)`) + (steps.length ? `   hit: ${steps.join('  ')}` : ''), x1 + 4, tpY, hexA(up, 0.95));
       pill(t.stage ? `SL ${fmt(t.sl)}  ${t.sl_r > 0 ? 'trail ' + t.sl_r + 'R' : 'breakeven'}` : `SL ${fmt(t.sl)}  -${money(risk$)}`, x1 + 4, slY, hexA(dn, 0.95));
       const res = t.exit_t ? `  →  ${t.reason} ${t.pnl >= 0 ? '+' : ''}${money(t.pnl)}` : '  →  OPEN';
       pill(`${t.side} ${t.qty} @ ${fmt(t.entry)}${res}`, x1 + 4, t.side === 'LONG' ? ye + 13 : ye - 13, 'rgba(15,23,42,.92)', t.exit_t ? (t.pnl >= 0 ? up : dn) : '#fff');
@@ -605,34 +612,81 @@ async function loadTrades() {
   const rows = await api(`/api/trades?mode=${S.mode}`);
   rows.sort((a, b) => b.entry_t - a.entry_t);
   $('#tradeRows').innerHTML = rows.map(t => `<tr>
-    <td>${tETf(t.entry_t)}</td><td><b>${t.symbol}</b></td><td><span class="badge ${t.side}">${t.side}</span></td><td>${t.qty}</td>
+    <td data-v="${t.entry_t}">${tETf(t.entry_t)}</td><td><b>${t.symbol}</b></td><td><span class="badge ${t.side}">${t.side}</span></td><td>${t.qty}</td>
     <td>${fmt(t.entry)}</td><td class="neg">${fmt(t.sl)}</td><td class="pos">${fmt(t.tp)}</td><td>${fmt(t.risk_per_share)}</td>
     <td>${t.exit != null ? fmt(t.exit) : '—'}</td><td>${t.reason || '<b class="pos">OPEN</b>'}${t.stage ? ` <span class="muted" title="${(t.fills || '').replace(/"/g, '')}">· ${t.stage} tgt</span>` : ''}</td>
     <td title="${(t.fills || '').replace(/"/g, '')}">${t.stage ? `${t.qty - (t.status === 'OPEN' ? t.qty_open : 0)}/${t.qty} · ${money(t.realized || 0)}` : '—'}</td>
-    <td class="${t.pnl > 0 ? 'pos' : t.pnl < 0 ? 'neg' : ''}">${t.status === 'CLOSED' ? money(t.pnl) : '—'}</td>
-    <td class="${t.r_multiple > 0 ? 'pos' : t.r_multiple < 0 ? 'neg' : ''}">${t.status === 'CLOSED' ? (t.r_multiple >= 0 ? '+' : '') + fmt(t.r_multiple) + 'R' : ''}</td>
+    <td data-v="${t.status === 'CLOSED' ? t.pnl : ''}" class="${t.pnl > 0 ? 'pos' : t.pnl < 0 ? 'neg' : ''}">${t.status === 'CLOSED' ? money(t.pnl) : '—'}</td>
+    <td data-v="${t.status === 'CLOSED' ? t.r_multiple : ''}" class="${t.r_multiple > 0 ? 'pos' : t.r_multiple < 0 ? 'neg' : ''}">${t.status === 'CLOSED' ? (t.r_multiple >= 0 ? '+' : '') + fmt(t.r_multiple) + 'R' : ''}</td>
     <td>${t.status === 'OPEN' && t.mode === S.tradeMode ? `<button class="btn danger sm" onclick="closePos('${t.symbol}')">Close</button>` : ''}</td></tr>`).join('')
     || '<tr><td colspan="14" class="muted" style="text-align:center;padding:20px">No paper trades in this book yet.</td></tr>';
+  applySort($('#tradeTable'));
   S.bookRows = rows;
 }
 const repQs = () => `mode=${S.mode}` + (S.repDay ? `&start=${S.repDay}&end=${S.repDay}` : '');
+/* ---------------- sortable tables: click a column name -> high to low, click again -> low to high */
+S.sorts = S.sorts || {};
+const cellVal = (td) => { if (!td) return ''; if (td.dataset.v !== undefined) { const n = parseFloat(td.dataset.v); return isNaN(n) ? td.dataset.v : n; }
+  const t = td.textContent.trim().replace(/[−–]/g, '-'), n = parseFloat(t.replace(/[$,%R+\s]/g, ''));
+  return /^[-+]?\$?[\d,.]+%?R?$/.test(t.replace(/\s/g, '')) && !isNaN(n) ? n : t.toLowerCase(); };
+function applySort(table) {
+  const st = S.sorts[table.id], body = table.tBodies[0]; if (!body) return;
+  [...table.tHead.rows[0].cells].forEach((th, i) => { th.classList.add('sortable'); th.dataset.dir = st && st.col === i ? st.dir : ''; });
+  if (!st) return;
+  const rows = [...body.rows].filter(r => r.cells.length > 1);
+  if (rows.length < 2) return;
+  const dir = st.dir === 'asc' ? 1 : -1;
+  rows.sort((x, y) => { const a = cellVal(x.cells[st.col]), b = cellVal(y.cells[st.col]);
+    const empty = (v) => v === '' || v === '—'; if (empty(a) !== empty(b)) return empty(a) ? 1 : -1;   // blanks always last
+    return (typeof a === 'number' && typeof b === 'number' ? a - b : String(a).localeCompare(String(b), undefined, { numeric: true })) * dir; });
+  rows.forEach(r => body.appendChild(r));
+}
+function sortableTable(sel) {
+  const table = $(sel);
+  table.addEventListener('click', (e) => {
+    const th = e.target.closest('th'); if (!th || !table.tHead.contains(th)) return;
+    const col = th.cellIndex, cur = S.sorts[table.id];
+    S.sorts[table.id] = { col, dir: cur && cur.col === col && cur.dir === 'desc' ? 'asc' : 'desc' };
+    applySort(table);
+  });
+}
+const repCols = (bySym) => [
+  bySym ? ['symbol', 'Symbol', (x) => `<b>${x.symbol}</b>`] : ['period', 'Period', (x) => x.period],
+  ...(bySym ? [['sector', 'Sector', (x) => x.sector || '—']] : []),
+  ['trades', 'Trades', (x) => x.trades],
+  ['win_rate', 'Win%', (x) => x.win_rate + '%'],
+  ['wins', 'W/L', (x) => `${x.wins}/${x.losses}`],
+  ['net_pnl', 'Net P&L', (x) => money(x.net_pnl), true],
+  ['open_booked', 'Booked (open)', (x) => x.open_booked ? money(x.open_booked) : '—', true, 'Already sold from trades that are still open (scale-out). Net P&L counts closed trades only.'],
+  ['profit_factor', 'PF', (x) => x.profit_factor ?? '—'],
+  ['avg_r', 'Avg R', (x) => fmt(x.avg_r), true],
+  ['total_r', 'Total R', (x) => fmt(x.total_r), true],
+  ...(bySym ? [['best', 'Best', (x) => money(x.best), true], ['worst', 'Worst', (x) => money(x.worst), true], ['hold_min', 'Hold (min)', (x) => x.hold_min ?? '—']] : []),
+  ['max_drawdown', 'Max DD', (x) => money(x.max_drawdown)],
+];
 async function loadReport() {
-  const all = S.repDay ? await api(`/api/report?mode=${S.mode}`) : null;
   const r = await api(`/api/report?${repQs()}`);
-  const days = ((all || r).daily || []).map(x => x.period).sort().reverse();
+  const days = r.days || (r.daily || []).map(x => x.period);
   const sel = $('#repDay'), keep = S.repDay;
   sel.innerHTML = '<option value="">All days</option>' + days.map(d => `<option value="${d}">${d}</option>`).join('');
   sel.value = days.includes(keep) ? keep : ''; S.repDay = sel.value;
   const s = r.summary;
-  const k = [['Net P&L', money(s.net_pnl), s.net_pnl], ['Win rate', s.win_rate + '%'], ['Gross profit', money(s.gross_win), 1], ['Gross loss', money(-s.gross_loss), -1], ['Wins / Losses', `${s.wins} / ${s.losses}`],
-    ['Profit factor', s.profit_factor ?? '—'], ['Avg R', fmt(s.avg_r)], ['Max DD', money(s.max_drawdown)], ['TP / Trail / SL / EOD', `${s.tp}/${s.trail ?? 0}/${s.sl}/${s.eod}`], ['Trades', s.trades]];
+  const k = [['Net P&L (closed)', money(s.net_pnl), s.net_pnl], ['Booked incl. open trades', money(s.net_incl_open ?? s.net_pnl), s.net_incl_open ?? s.net_pnl],
+    ['Win rate', s.win_rate + '%'], ['Gross profit', money(s.gross_win), 1], ['Gross loss', money(-s.gross_loss), -1], ['Wins / Losses', `${s.wins} / ${s.losses}`],
+    ['Profit factor', s.profit_factor ?? '—'], ['Avg R', fmt(s.avg_r)], ['Max DD', money(s.max_drawdown)], ['TP / Trail / SL / EOD', `${s.tp}/${s.trail ?? 0}/${s.sl}/${s.eod}`], ['Trades', s.trades + (s.open ? ` (+${s.open} open)` : '')]];
   $('#repKpis').innerHTML = k.map(([a, b, c]) => `<div class="kpi"><div class="k">${a}</div><div class="v ${c > 0 ? 'pos' : c < 0 ? 'neg' : ''}">${b}</div></div>`).join('');
-  const rows = r[S.period] || [];
-  const first = S.period === 'by_symbol' ? 'symbol' : 'period';
-  $('#repTable').innerHTML = `<thead><tr><th>${first}</th><th>Trades</th><th>Win%</th><th>W/L</th><th>Net P&L</th><th>PF</th><th>Avg R</th><th>Max DD</th></tr></thead><tbody>` +
-    (rows.map(x => `<tr><td>${x[first]}</td><td>${x.trades}</td><td>${x.win_rate}%</td><td>${x.wins}/${x.losses}</td>
-      <td class="${x.net_pnl > 0 ? 'pos' : x.net_pnl < 0 ? 'neg' : ''}">${money(x.net_pnl)}</td><td>${x.profit_factor ?? '—'}</td><td>${fmt(x.avg_r)}</td><td>${money(x.max_drawdown)}</td></tr>`).join('')
-      || '<tr><td colspan="8" class="muted">No closed trades yet</td></tr>') + '</tbody>';
+  // a single day picked in the Daily view -> every stock's result for that day
+  const bySym = S.period === 'by_symbol' || (S.period === 'daily' && !!S.repDay);
+  const rows = bySym ? (r.by_symbol || []) : (r[S.period] || []);
+  const cols = repCols(bySym), c = (v) => v > 0 ? 'pos' : v < 0 ? 'neg' : '';
+  const tbl = $('#repTable');
+  const view = bySym ? 'sym' : 'per';
+  if (tbl.dataset.view !== view) { delete S.sorts.repTable; tbl.dataset.view = view; }   // columns changed: forget the old sort
+  tbl.innerHTML = (bySym && S.period === 'daily' ? `<caption>Every stock on <b>${S.repDay}</b> · click a column to sort · pick "All days" to go back</caption>` : '') +
+    `<thead><tr>${cols.map(x => `<th${x[4] ? ` title="${x[4]}"` : ''}>${x[1]}</th>`).join('')}</tr></thead><tbody>` +
+    (rows.map(x => `<tr>${cols.map(([key, , f, col]) => `<td data-v="${key === 'wins' ? x.win_rate : (x[key] ?? '')}"${col ? ` class="${c(x[key])}"` : ''}>${f(x)}</td>`).join('')}</tr>`).join('')
+      || `<tr><td colspan="${cols.length}" class="muted">No closed trades yet</td></tr>`) + '</tbody>';
+  applySort(tbl);
   S.rep = r; drawEq();
 }
 /* ---------------- report chart: equity curve / daily P&L / each trade */
@@ -695,8 +749,9 @@ $$('#periodSeg button').forEach(b => b.onclick = () => { $$('#periodSeg button')
 $('#modeSel').onchange = () => { S.mode = $('#modeSel').value; S.repDay = ''; loadTrades(); loadReport(); };
 $('#dlHtml').onclick = () => window.open(`/api/report.html?${repQs()}`);
 $('#repDay').onchange = () => { S.repDay = $('#repDay').value; loadReport(); };
-$('#repTable').addEventListener('click', (e) => {     // click a day in the Daily table -> that day's report
-  const tr = e.target.closest('tr'); if (S.period !== 'daily' || !tr || !tr.cells[0]) return;
+sortableTable('#repTable'); sortableTable('#tradeTable');
+$('#repTable').addEventListener('click', (e) => {     // click a day in the Daily table -> every stock that day
+  const tr = e.target.closest('tbody tr'); if (S.period !== 'daily' || !tr || !tr.cells[0]) return;
   const d = tr.cells[0].textContent.trim(); if (/^\d{4}-\d{2}-\d{2}$/.test(d)) { S.repDay = S.repDay === d ? '' : d; loadReport(); }
 });
 const dlTradesCsv = () => { const a = document.createElement('a'); a.href = `/api/trades.csv?mode=${encodeURIComponent(S.mode)}`; a.download = ''; document.body.appendChild(a); a.click(); a.remove(); };
@@ -729,7 +784,7 @@ function btStatus(st) {
 /* ------------------------------------------------------------ settings */
 const FIELDS = ['timeframe_min', 'swing_left', 'swing_right', 'entry_mode', 'swing_reset_daily', 'skip_intermediate_swings', 'use_wick_filter', 'sl_from', 'trade_premarket', 'entry_window_bars', 'min_wick', 'rth_only', 'rr', 'sizing_mode', 'buying_power_usd', 'risk_usd', 'fixed_qty',
   'one_trade_per_symbol', 'session_start', 'session_end', 'entry_cutoff', 'flatten_time',
-  'require_level_touch', 'premarket_start', 'scale_out_enabled', 'scale_hold_rest',
+  'require_level_touch', 'premarket_start', 'scale_out_enabled', 'scale_hold_rest', 'runner_trail_enabled', 'runner_trail_step_r',
   'daily_loss_enabled', 'daily_loss_usd', 'daily_profit_enabled', 'daily_profit_usd',
   'profit_tier_enabled', 'profit_tier_usd', 'profit_tier_pct', 'half_size_enabled', 'half_size_after', 'half_size_pct',
   'range_filter_enabled', 'min_swing_atr'];
@@ -835,11 +890,14 @@ function scaleHint() {
     if (!hold) b[b.length - 1] = q;
     return b.map((v, i) => v - (b[i - 1] || 0)).join(' / ') + (hold ? ` → ${q - b[b.length - 1]} runner` : ''); };
   $('#scaleHint').innerHTML = rows.join('<br>') +
-    (left > 0 ? `<br><b>${left}%</b> runner: no target, closes only at its stop, end of day, manual close, kill switch or a day limit.` : '<br>All shares are booked by the last target.') +
+    (left > 0 ? `<br><b>${left}%</b> runner: no target, closes only at its stop, end of day, manual close, kill switch or a day limit.` +
+      ($('#s_runner_trail_enabled').checked ? (() => { const st = Math.max(0.05, +$('#s_runner_trail_step_r').value || 0.5), b = Math.max(...plan.map(x => x.r));
+        const f = (v) => +v.toFixed(2); return `<br>Runner stop trails every <b>${st}R</b>: ${f(b + st)}R → SL ${f(b)}R · ${f(b + 2 * st)}R → SL ${f(b + st)}R · ${f(b + 3 * st)}R → SL ${f(b + 2 * st)}R … (never moves back).`; })() : '<br>Runner stop does not trail.')
+      : '<br>All shares are booked by the last target.') +
     (warns.length ? `<br><span class="warn-t">${warns.join('<br>')}</span>` : '') +
     `<br><span class="muted">Whole shares, rounded down on the running total: 100 sh → ${ex(100)} · 37 sh → ${ex(37)}.</span>`;
 }
-['#s_scale_out_enabled', '#s_scale_hold_rest'].forEach(id => $(id).addEventListener('input', scaleHint));
+['#s_scale_out_enabled', '#s_scale_hold_rest', '#s_runner_trail_enabled', '#s_runner_trail_step_r'].forEach(id => $(id).addEventListener('input', scaleHint));
 /* afternoon size only matters if entries are still allowed after it starts */
 function halfWarn() {
   const on = $('#s_half_size_enabled').checked, from = $('#s_half_size_after').value, cut = $('#s_entry_cutoff').value, w = $('#halfWarn');
@@ -935,6 +993,7 @@ function handle(msg) {
     case 'status': onStatus(d); break;
     case 'resync': init(true); break;
     case 'sectors': setSectors(d); break;
+    case 'spx_iv': renderIV(d); break;
     case 'tick': {
       updateWatch(d.watch); setDay(d.day);
       const f = $('#optLive').checked ? d.forming[S.sel] : null;
@@ -1031,6 +1090,31 @@ async function loadSectorMap() {
   catch (e) { /* an older running server has no lookup service yet: the built-in map still groups everything it knows */ }
 }
 loadSectorMap();
+/* ---------------- SPX implied volatility card (above the trade log) */
+function renderIV(d) {
+  if (!d) return;
+  const now = d.now, hist = d.history || [];
+  if (!d.has_key) { $('#ivAt').textContent = 'needs the Databento key'; return; }
+  if (!now) { $('#ivAt').textContent = d.busy ? 'calculating…' : (d.error ? 'error: ' + d.error : 'no data yet'); return; }
+  const prev = [...hist].reverse().find(h => h.day < now.day);
+  const ch = prev ? now.iv30 - prev.iv30 : null;
+  const live = !hist.some(h => h.at === now.at);
+  $('#ivAt').textContent = (live ? 'live · ' : 'close · ') + now.at.slice(5, 10) + ' ' + now.at.slice(11, 16) + ' ET' + (d.busy ? ' · updating…' : '');
+  $('#ivNow').textContent = now.iv30.toFixed(2) + '%';
+  $('#ivChg').innerHTML = ch == null ? '' : `<span class="${ch > 0 ? 'neg' : ch < 0 ? 'pos' : ''}">${ch > 0 ? '▲ +' : ch < 0 ? '▼ ' : ''}${ch.toFixed(2)}</span> vs ${prev.day.slice(5)}`;
+  $('#ivMove').textContent = fmt(now.move_day, 1);
+  $('#ivMovePct').textContent = now.move_day_pct + '% · week ±' + fmt(now.move_week, 0);
+  $('#ivSpx').textContent = now.spx.toLocaleString(undefined, { maximumFractionDigits: 2 });
+  $('#ivWeek').textContent = 'from option prices';
+  $('#ivFront').textContent = now.front_iv.toFixed(2) + '%';
+  $('#ivFrontD').textContent = now.front_expiry.slice(5) + ' · ' + (now.front_days < 1 ? Math.round(now.front_days * 24) + 'h left' : now.front_days + 'd');
+  const h = hist.slice(-20), lo = Math.min(...h.map(x => x.iv30)), hi = Math.max(...h.map(x => x.iv30));
+  $('#ivHist').innerHTML = h.length ? h.map(x => `<i style="height:${18 + 82 * (hi > lo ? (x.iv30 - lo) / (hi - lo) : .5)}%" title="${x.day}: 30-day IV ${x.iv30}% · SPX ${x.spx} · move ±${x.move_day}"></i>`).join('')
+    + `<span class="iv-rng">${lo.toFixed(1)}–${hi.toFixed(1)}% · last ${h.length} closes</span>` : '';
+}
+const loadIV = () => api('/api/spx_iv').then(renderIV).catch(() => { $('#ivAt').textContent = 'restart the screener to enable'; });
+$('#ivRefresh').onclick = () => { $('#ivAt').textContent = 'calculating…'; post('/api/spx_iv/refresh', {}).catch(() => {}); };
+loadIV();
 init(false).then(connect);
 
 // ---------- sector performance (Finviz-style 1 day performance) ----------
