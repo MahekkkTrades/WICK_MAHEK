@@ -206,7 +206,7 @@ th{{color:#9ca3af;font-weight:600}} .pos{{color:#22c55e}} .neg{{color:#ef4444}}
 .card{{background:#111827;border:1px solid #1f2937;border-radius:12px;padding:16px}}
 </style></head><body>
 <h1>Edge Swing-Wick Screener &mdash; Performance Report</h1>
-<div class='muted'>Mode: <b>{mode}</b> &middot; Generated {gen} &middot; {s_cfg['timeframe_min']}m Swing indicator ({s_cfg['swing_left']}/{s_cfg.get('swing_right', 0)}, { {'swing_next': 'candle-after-swing (hindsight)', 'market_next': 'next-candle-open', 'next_candle': 'next-candle touch'}.get(s_cfg.get('entry_mode'), 'first-touch') } entry) &middot; RR 1:{s_cfg['rr']:g}</div>
+<div class='muted'>Mode: <b>{mode}</b> &middot; Generated {gen} &middot; {s_cfg['timeframe_min']}m Swing indicator ({s_cfg['swing_left']}/{s_cfg.get('swing_right', 0)}, { {'swing_next': 'candle-after-swing (hindsight)', 'market_next': 'next-candle-open', 'candle_next': 'higher-high / lower-low next-candle-open', 'next_candle': 'next-candle touch'}.get(s_cfg.get('entry_mode'), 'first-touch') } entry) &middot; RR 1:{s_cfg['rr']:g}</div>
 <div class='kpis'>{kpi_html}</div>
 <h2>Equity curve</h2><div class='card'>{_svg_equity(r['equity'])}</div>
 <h2>Monthly</h2>{_table(r['monthly'], 'period')}

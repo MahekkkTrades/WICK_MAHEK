@@ -47,6 +47,14 @@ Trade - entry_mode:
                  trade is entered at the OPEN of the very next candle - no box
                  touch needed. Swing high -> SHORT, swing low -> LONG.
                  SL = swing-high wick top + offset / swing-low wick bottom - offset.
+  "candle_next": no swing needed. Every closed candle that makes a HIGHER HIGH than the
+                 candle before it (and not also a lower low), with an upper wick, marks its
+                 wick and goes SHORT at the open of the very next candle; a LOWER LOW (and
+                 not also a higher high) with a lower wick goes LONG. SL = that candle's
+                 high + candle_sl_buffer (short) / low - buffer (long). One trade at a time:
+                 while a trade is open every new signal is ignored. With candle_hold (default)
+                 there is no target: the trade runs until its stop, end of day, manual close,
+                 kill switch or a day limit; with candle_hold off the targets / scale plan apply.
   "next_candle": only the candle right after the box forms (entry_window_bars)
                  may touch it. Touch -> trade. No touch -> box INVALID.
   "first_touch": the box stays live until its first touch or the entry cutoff.
@@ -406,6 +414,39 @@ class Engine:
         if len(st.swing_bars) > 200:
             st.swing_bars = st.swing_bars[-200:]
         self._detect_swings(st, bar, replay)
+        if self.s.get("entry_mode") == "candle_next":
+            self._candle_signal(st, bar, replay)
+
+    def _candle_signal(self, st: SymbolState, bar: Bar, replay: bool):
+        """candle_next: a higher high -> SHORT, a lower low -> LONG, at the next candle's open."""
+        s, tf = self.s, self.tf_sec()
+        if st.position is not None or len(st.swing_bars) < 2:
+            return                     # one trade at a time: signals during a trade are ignored
+        prev = st.swing_bars[-2]
+        if ny_date(prev.t) != ny_date(bar.t) or prev.t != bar.t - tf:
+            return                     # compare with the candle right before it, same day only
+        created = bar.t + tf
+        start = _hm(s["premarket_start"] if s.get("trade_premarket") else s["session_start"])
+        if not (start <= ny_minutes(created) < _hm(s["entry_cutoff"])) or self.day_lock.get(ny_date(created)):
+            return
+        hh, ll = bar.h > prev.h, bar.l < prev.l
+        if hh and not ll and bar.h > max(bar.o, bar.c):
+            kind, top, bottom = "high", bar.h, max(bar.o, bar.c)
+        elif ll and not hh and min(bar.o, bar.c) > bar.l:
+            kind, top, bottom = "low", min(bar.o, bar.c), bar.l
+        else:
+            return
+        box = Box(id=f"{st.symbol}-{bar.t}-{kind}", symbol=st.symbol, kind=kind, t=bar.t,
+                  created_t=created, top=round(top, 4), bottom=round(bottom, 4),
+                  wick=round(top - bottom, 4), window_end=created + tf)
+        st.boxes.append(box)
+        if len(st.boxes) > 600:
+            st.boxes = st.boxes[-600:]
+        self._ev("box", box.as_dict(), replay)
+        self._log(st.symbol, created, "BOX",
+                  f"{'Higher high' if kind == 'high' else 'Lower low'} candle "
+                  f"{datetime.fromtimestamp(bar.t, NY):%H:%M} (wick {box.bottom:.2f}-{box.top:.2f})"
+                  f" - {'SHORT' if kind == 'high' else 'LONG'} at the open of the next candle", replay)
 
     def _expire(self, st: SymbolState, now: int, replay: bool):
         for b in st.boxes[-30:]:              # only the newest boxes can still be active
@@ -486,7 +527,7 @@ class Engine:
         if len(st.swings) > 1500:
             st.swings = st.swings[-1500:]
         self._ev("swing", sw.as_dict(), replay)
-        if not ok:
+        if not ok or self.s.get("entry_mode") == "candle_next":   # candle_next: swings are only drawn
             return
         emode = self.s.get("entry_mode", "next_candle")
         first = emode == "first_touch"
@@ -534,7 +575,7 @@ class Engine:
         for b in st.boxes[-30:]:
             if b.status != "active" or not (b.created_t <= ts < b.window_end):
                 continue
-            if s.get("entry_mode") == "market_next":   # enter at the open, no touch needed
+            if s.get("entry_mode") in ("market_next", "candle_next"):   # enter at the open, no touch needed
                 touched.append(b)
                 continue
             hit = (h >= b.bottom) if b.kind == "high" else (l <= b.top)
@@ -605,10 +646,17 @@ class Engine:
                       replay)
             self._ev("box", b.as_dict(), replay)
             return
-        mkt = s.get("entry_mode") in ("market_next", "swing_next")
-        from_entry = s.get("sl_from", "wick") == "entry"
+        candle = s.get("entry_mode") == "candle_next"
+        mkt = candle or s.get("entry_mode") in ("market_next", "swing_next")
+        from_entry = s.get("sl_from", "wick") == "entry" and not candle
         ref = o if from_entry else (b.top if b.kind == "high" else b.bottom)
-        offset = tier_value(s["sl_tiers"], ref, "offset")
+        if candle:                     # stop just beyond the signal candle's high / low
+            try:
+                offset = max(0.0, float(s.get("candle_sl_buffer", 0.01) or 0))
+            except (TypeError, ValueError):
+                offset = 0.01
+        else:
+            offset = tier_value(s["sl_tiers"], ref, "offset")
         if offset is None:
             b.status = "skipped"
             self._log(st.symbol, ts, "SKIP", f"No SL tier for price {ref:.2f}", replay)
@@ -616,6 +664,8 @@ class Engine:
             return
         # with the scale-out plan the first target is the plan's first rung (1:1), not the fixed RR
         rr = self._plan()[0]["r"] if self._scaling() else float(s["rr"])
+        if candle and s.get("candle_hold", True):
+            rr = 0.0                   # no target: held until the stop / end of day (tp = entry)
         if b.kind == "high":           # SHORT at box bottom
             side = "SHORT"
             entry = o if mkt else max(b.bottom, o)
@@ -722,7 +772,7 @@ class Engine:
             px = p.sl if entry_bar else (min(p.sl, o) if long else max(p.sl, o))
             self._exit(st, ts, px, "TRAIL" if p.stage else "SL", replay)
             return
-        if entry_bar:
+        if entry_bar or not p.rr:      # rr 0 = no target (candle_next hold)
             return
         # target(s): with the ladder, every target hit books part of the position, trails the
         # stop and extends the target; one fast bar can climb several rungs.

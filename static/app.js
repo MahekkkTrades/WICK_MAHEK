@@ -135,6 +135,7 @@ applyBottomUi();
 const coalesce = (fn, ms) => { let tm = 0; return () => { if (!tm) tm = setTimeout(() => { tm = 0; fn(); }, ms); }; };
 const fmt = (v, d = 2) => (v == null || isNaN(v)) ? '—' : Number(v).toFixed(d);
 /* an open trade past its last scale-out target: the rest runs with no target */
+const noTarget = (t) => !+t.rr;   // higher-high / lower-low hold: no target, runs to its stop / EOD
 const isRunner = (t) => { const s = (S.cfg && S.cfg.strategy) || {};
   return !t.exit_t && t.status !== 'CLOSED' && !!s.scale_out_enabled && s.scale_hold_rest !== false &&
     (t.stage || 0) >= (Array.isArray(s.scale_plan) && s.scale_plan.length ? s.scale_plan.length : 3); };
@@ -275,12 +276,12 @@ function setPosition() {
   if (!p) { card.classList.add('hidden'); return; }
   priceLines.push(candle.createPriceLine({ price: p.entry, color: css('--accent'), lineWidth: 1, lineStyle: 0, title: `${p.side} entry` }));
   priceLines.push(candle.createPriceLine({ price: p.sl, color: css('--down'), lineWidth: 1, lineStyle: 2, title: p.stage ? (p.sl_r > 0 ? `SL trail ${p.sl_r}R` : p.sl_r === 0 ? 'SL breakeven' : 'SL') : 'SL' }));
-  if (!isRunner(p)) priceLines.push(candle.createPriceLine({ price: p.tp, color: css('--up'), lineWidth: 1, lineStyle: 2, title: 'TP 1:' + p.rr }));
+  if (!isRunner(p) && !noTarget(p)) priceLines.push(candle.createPriceLine({ price: p.tp, color: css('--up'), lineWidth: 1, lineStyle: 2, title: 'TP 1:' + p.rr }));
   const openQ = p.stage ? p.qty_open : p.qty;
   const last = w.last, per = p.side === 'LONG' ? last - p.entry : p.entry - last, upnl = per * openQ + (p.realized || 0);
   card.classList.remove('hidden');
   card.innerHTML = `<div class="t"><span class="badge ${p.side}">${p.side}</span> ${openQ}${p.stage ? '/' + p.qty : ''} × ${S.sel} @ ${fmt(p.entry)}</div>
-    <div>SL <b class="neg">${fmt(p.sl)}</b>${p.stage ? ` (${p.sl_r === 0 ? 'breakeven' : p.sl_r <= -1 ? 'original stop' : p.sl_r + 'R'})` : ''} · ${isRunner(p) ? `<b class="pos">runner</b> (${runnerTxt(p)})` : `TP <b class="pos">${fmt(p.tp)}</b> (${p.rr}R)`} · risk ${fmt(p.risk_per_share)}/sh</div>
+    <div>SL <b class="neg">${fmt(p.sl)}</b>${p.stage ? ` (${p.sl_r === 0 ? 'breakeven' : p.sl_r <= -1 ? 'original stop' : p.sl_r + 'R'})` : ''} · ${noTarget(p) ? '<b class="pos">no target</b> (held until stop / end of day)' : isRunner(p) ? `<b class="pos">runner</b> (${runnerTxt(p)})` : `TP <b class="pos">${fmt(p.tp)}</b> (${p.rr}R)`} · risk ${fmt(p.risk_per_share)}/sh</div>
     ${p.stage ? `<div>Booked ${p.qty - p.qty_open} sh at ${p.stage} target${p.stage > 1 ? 's' : ''}: <b class="pos">${money(p.realized)}</b></div>` : ''}
     <div>Open P&L <b class="${upnl >= 0 ? 'pos' : 'neg'}">${money(upnl)}</b> (${fmt(per / p.risk_per_share)}R)</div>
     <button class="btn danger sm" style="margin-top:6px" onclick="closePos('${S.sel}')">Close now</button>`;
@@ -400,7 +401,7 @@ function drawLoop() {
     octx.setLineDash([4, 4]); octx.beginPath(); octx.moveTo(xa, y1 + h / 2); octx.lineTo(xa + w, y1 + h / 2);
     octx.strokeStyle = live ? 'rgba(255,255,255,.55)' : hexA(mut, 0.25); octx.stroke(); octx.setLineDash([]);
     if (live) {
-      const label = `${b.kind === 'high' ? 'SHORT' : 'LONG'} zone ${fmt(b.bottom)}–${fmt(b.top)}${b.level ? ' @ ' + b.level : ''} · ${({ swing_next: 'candle after swing', market_next: 'enter next candle open', next_candle: 'next candle only' })[S.cfg.strategy.entry_mode] || 'first touch'}`;
+      const label = `${b.kind === 'high' ? 'SHORT' : 'LONG'} zone ${fmt(b.bottom)}–${fmt(b.top)}${b.level ? ' @ ' + b.level : ''} · ${({ swing_next: 'candle after swing', market_next: 'enter next candle open', candle_next: 'higher high / lower low → next candle open', next_candle: 'next candle only' })[S.cfg.strategy.entry_mode] || 'first touch'}`;
       octx.font = '700 10px Inter, sans-serif';
       const tw = octx.measureText(label).width, ly = b.kind === 'high' ? y1 - 17 : y1 + h + 3;
       octx.fillStyle = hexA(col, 0.9); octx.beginPath(); octx.roundRect ? octx.roundRect(xa, ly, tw + 10, 14, 4) : octx.rect(xa, ly, tw + 10, 14); octx.fill();
@@ -416,7 +417,7 @@ function drawLoop() {
     };
     for (const t of (curOnly ? S.trades.filter(x => !x.exit_t) : S.trades)) {
       const x1 = xOf(t.entry_t), x2 = t.exit_t ? xOf(t.exit_t) : plotW;
-      const ye = candle.priceToCoordinate(t.entry), ys = candle.priceToCoordinate(t.sl), yt = candle.priceToCoordinate(t.tp);
+      const ye = candle.priceToCoordinate(t.entry), ys = candle.priceToCoordinate(t.sl), nt = noTarget(t), yt = nt ? ye : candle.priceToCoordinate(t.tp);
       if (x1 == null || x2 == null || ye == null || ys == null || yt == null) continue;
       const w = Math.max(90, x2 - x1), open = !t.exit_t;
       const risk$ = t.risk_per_share * t.qty, rew$ = risk$ * t.rr;
@@ -437,7 +438,7 @@ function drawLoop() {
       // labels
       const tpY = t.side === 'LONG' ? yt + 12 : yt - 12, slY = t.side === 'LONG' ? ys - 12 : ys + 12;
       const steps = [...(t.fills || '').matchAll(/\(([\d.]+)R\)/g)].map(m => m[1] + 'R ✓');
-      pill((isRunner(t) ? `RUNNER ${t.qty_open} sh · ${runnerNext(t) ? 'trail next ' + runnerNext(t).r + 'R' : 'no target'}` : `TP ${fmt(t.tp)}  +${money(rew$)}  (${t.rr}R)`) + (steps.length ? `   hit: ${steps.join('  ')}` : ''), x1 + 4, tpY, hexA(up, 0.95));
+      pill((nt ? `HOLD · no target · to stop / end of day` : isRunner(t) ? `RUNNER ${t.qty_open} sh · ${runnerNext(t) ? 'trail next ' + runnerNext(t).r + 'R' : 'no target'}` : `TP ${fmt(t.tp)}  +${money(rew$)}  (${t.rr}R)`) + (steps.length ? `   hit: ${steps.join('  ')}` : ''), x1 + 4, tpY, hexA(up, 0.95));
       pill(t.stage ? `SL ${fmt(t.sl)}  ${t.sl_r > 0 ? 'trail ' + t.sl_r + 'R' : 'breakeven'}` : `SL ${fmt(t.sl)}  -${money(risk$)}`, x1 + 4, slY, hexA(dn, 0.95));
       const res = t.exit_t ? `  →  ${t.reason} ${t.pnl >= 0 ? '+' : ''}${money(t.pnl)}` : '  →  OPEN';
       pill(`${t.side} ${t.qty} @ ${fmt(t.entry)}${res}`, x1 + 4, t.side === 'LONG' ? ye + 13 : ye - 13, 'rgba(15,23,42,.92)', t.exit_t ? (t.pnl >= 0 ? up : dn) : '#fff');
@@ -614,7 +615,7 @@ async function loadTrades() {
   rows.sort((a, b) => b.entry_t - a.entry_t);
   $('#tradeRows').innerHTML = rows.map(t => `<tr>
     <td data-v="${t.entry_t}">${tETf(t.entry_t)}</td><td><b>${t.symbol}</b></td><td><span class="badge ${t.side}">${t.side}</span></td><td>${t.qty}</td>
-    <td>${fmt(t.entry)}</td><td class="neg">${fmt(t.sl)}</td><td class="pos">${fmt(t.tp)}</td><td>${fmt(t.risk_per_share)}</td>
+    <td>${fmt(t.entry)}</td><td class="neg">${fmt(t.sl)}</td><td class="pos">${noTarget(t) ? 'hold' : fmt(t.tp)}</td><td>${fmt(t.risk_per_share)}</td>
     <td>${t.exit != null ? fmt(t.exit) : '—'}</td><td>${t.reason || '<b class="pos">OPEN</b>'}${t.stage ? ` <span class="muted" title="${(t.fills || '').replace(/"/g, '')}">· ${t.stage} tgt</span>` : ''}</td>
     <td title="${(t.fills || '').replace(/"/g, '')}">${t.stage ? `${t.qty - (t.status === 'OPEN' ? t.qty_open : 0)}/${t.qty} · ${money(t.realized || 0)}` : '—'}</td>
     <td data-v="${t.status === 'CLOSED' ? t.pnl : ''}" class="${t.pnl > 0 ? 'pos' : t.pnl < 0 ? 'neg' : ''}">${t.status === 'CLOSED' ? money(t.pnl) : '—'}</td>
@@ -783,7 +784,7 @@ function btStatus(st) {
 }
 
 /* ------------------------------------------------------------ settings */
-const FIELDS = ['timeframe_min', 'swing_left', 'swing_right', 'entry_mode', 'swing_reset_daily', 'skip_intermediate_swings', 'use_wick_filter', 'sl_from', 'trade_premarket', 'entry_window_bars', 'min_wick', 'rth_only', 'rr', 'sizing_mode', 'buying_power_usd', 'risk_usd', 'fixed_qty',
+const FIELDS = ['timeframe_min', 'swing_left', 'swing_right', 'entry_mode', 'candle_hold', 'candle_sl_buffer', 'swing_reset_daily', 'skip_intermediate_swings', 'use_wick_filter', 'sl_from', 'trade_premarket', 'entry_window_bars', 'min_wick', 'rth_only', 'rr', 'sizing_mode', 'buying_power_usd', 'risk_usd', 'fixed_qty',
   'one_trade_per_symbol', 'session_start', 'session_end', 'entry_cutoff', 'flatten_time',
   'require_level_touch', 'premarket_start', 'scale_out_enabled', 'scale_hold_rest', 'runner_trail_enabled', 'runner_trail_step_r',
   'daily_loss_enabled', 'daily_loss_usd', 'daily_profit_enabled', 'daily_profit_usd',
@@ -1066,7 +1067,7 @@ async function init(soft) {
   S.cfg = cfgDirty && S.cfg ? { ...st.config, strategy: S.cfg.strategy } : st.config;
   S.universe = st.universe; S.tradeMode = st.trade_mode || 'sim';
   if (soft && prevTM && prevTM !== S.tradeMode) { S.mode = S.tradeMode; $('#modeSel').value = S.mode; }
-  $('#feedInfo').textContent = `${st.has_key ? 'Databento key ✓' : 'No Databento key – simulator'} · ${st.dataset} · ${st.schema} · ${S.cfg.strategy.timeframe_min}m Swing indicator (${S.cfg.strategy.swing_left}/${S.cfg.strategy.swing_right}) · ${({ swing_next: 'candle-after-swing (hindsight)', market_next: 'next-candle-open', next_candle: 'next-candle touch' })[S.cfg.strategy.entry_mode] || 'first-touch'} entry · RR 1:${S.cfg.strategy.rr}`;
+  $('#feedInfo').textContent = `${st.has_key ? 'Databento key ✓' : 'No Databento key – simulator'} · ${st.dataset} · ${st.schema} · ${S.cfg.strategy.timeframe_min}m Swing indicator (${S.cfg.strategy.swing_left}/${S.cfg.strategy.swing_right}) · ${({ swing_next: 'candle-after-swing (hindsight)', market_next: 'next-candle-open', candle_next: 'higher-high / lower-low next-candle-open', next_candle: 'next-candle touch' })[S.cfg.strategy.entry_mode] || 'first-touch'} entry · RR 1:${S.cfg.strategy.rr}`;
   $('#feedDesc').innerHTML = `Current: <b>${st.feed_mode.toUpperCase()}</b><br>Dataset ${st.dataset} (${st.schema})${st.has_key ? '' : '<br><span class="neg">Add DATABENTO_API_KEY in .env for live data</span>'}`;
   if (!soft) { S.mode = S.tradeMode; $('#modeSel').value = S.mode; }
   onStatus(st.status); updateWatch(st.watch); setDay(st.day);

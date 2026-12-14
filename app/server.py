@@ -60,6 +60,8 @@ def load_cfg(store: Store | None = None) -> dict:
     s.setdefault("scale_hold_rest", True)
     s.setdefault("runner_trail_enabled", True)
     s.setdefault("runner_trail_step_r", 0.5)
+    s.setdefault("candle_hold", True)        # candle_next: no target, hold until stop / EOD
+    s.setdefault("candle_sl_buffer", 0.01)   # candle_next: stop this far beyond the signal candle
     _clean_trail(s)
     for old in ("scale_first_r", "scale_step_r", "scale_book_pcts"):   # replaced by scale_plan
         s.pop(old, None)
