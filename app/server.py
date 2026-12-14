@@ -31,6 +31,15 @@ CFG_PATH = ROOT / "config.json"
 REPORT_DIR = ROOT / "reports"
 
 
+def _clean_trail(s: dict) -> None:
+    """Trail step: blank, 0 or nonsense means the 0.5R default (so the box shows what is used)."""
+    try:
+        v = float(s.get("runner_trail_step_r") or 0)
+    except (TypeError, ValueError):
+        v = 0
+    s["runner_trail_step_r"] = round(v, 2) if v >= 0.05 else 0.5
+
+
 def load_cfg(store: Store | None = None) -> dict:
     cfg = json.loads(CFG_PATH.read_text())
     if store is not None and store.pg:
@@ -51,6 +60,7 @@ def load_cfg(store: Store | None = None) -> dict:
     s.setdefault("scale_hold_rest", True)
     s.setdefault("runner_trail_enabled", True)
     s.setdefault("runner_trail_step_r", 0.5)
+    _clean_trail(s)
     for old in ("scale_first_r", "scale_step_r", "scale_book_pcts"):   # replaced by scale_plan
         s.pop(old, None)
     # daily limits: stop trading (and flatten) once the day is -$500 or +$3000
@@ -438,6 +448,7 @@ def get_cfg():
 def set_cfg(payload: dict = Body(...)):
     if "strategy" in payload:
         hub.cfg["strategy"].update(payload["strategy"])
+        _clean_trail(hub.cfg["strategy"])
     if "ui" in payload:
         hub.cfg["ui"].update(payload["ui"])
     save_cfg(hub.cfg)

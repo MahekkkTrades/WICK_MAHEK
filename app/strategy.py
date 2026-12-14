@@ -741,7 +741,11 @@ class Engine:
         s, p = self.s, st.position
         if not s.get("runner_trail_enabled", True) or not p.risk_per_share:
             return
-        step = max(0.05, float(s.get("runner_trail_step_r", 0.5) or 0.5))
+        try:
+            step = float(s.get("runner_trail_step_r") or 0)
+        except (TypeError, ValueError):
+            step = 0
+        step = step if step >= 0.05 else 0.5              # blank / 0 -> the 0.5R default
         base = self._plan()[-1]["r"]
         sign = 1 if p.side == "LONG" else -1
         reached = (best - p.entry) * sign / p.risk_per_share

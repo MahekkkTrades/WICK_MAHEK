@@ -138,10 +138,11 @@ const fmt = (v, d = 2) => (v == null || isNaN(v)) ? '—' : Number(v).toFixed(d)
 const isRunner = (t) => { const s = (S.cfg && S.cfg.strategy) || {};
   return !t.exit_t && t.status !== 'CLOSED' && !!s.scale_out_enabled && s.scale_hold_rest !== false &&
     (t.stage || 0) >= (Array.isArray(s.scale_plan) && s.scale_plan.length ? s.scale_plan.length : 3); };
+const trailStep = (v) => (+v >= 0.05 ? +v : 0.5);   // blank / 0 -> 0.5R, as the server
 /* runner trailing stop: the R level that moves its stop next (last target + one step until the first move) */
 const runnerNext = (t) => { const s = (S.cfg && S.cfg.strategy) || {}; if (s.runner_trail_enabled === false) return null;
   const plan = Array.isArray(s.scale_plan) && s.scale_plan.length ? s.scale_plan : DEFAULT_PLAN;
-  const base = Math.max(...plan.map(x => +x.r)), step = Math.max(0.05, +s.runner_trail_step_r || 0.5);
+  const base = Math.max(...plan.map(x => +x.r)), step = trailStep(s.runner_trail_step_r);
   const r = t.rr > base + 1e-9 ? +t.rr : base + step, sign = t.side === 'LONG' ? 1 : -1;
   return { r: +r.toFixed(2), px: t.entry + sign * r * t.risk_per_share, step }; };
 const runnerTxt = (t) => { const n = runnerNext(t); return n ? `stop trails every ${n.step}R · next ${n.r}R @ ${fmt(n.px)}` : 'no target'; };
@@ -874,7 +875,7 @@ function scaleHint() {
   const plan = planRows().filter(x => x.r > 0 && x.pct > 0).slice().sort((a, b) => a.r - b.r);
   const slTxt = (v) => v <= -1 ? 'original stop' : v === 0 ? 'breakeven' : v < 0 ? `${v}R (below entry)` : `${v}R`;
   const warns = [];
-  const rows = []; let cum = 0;
+  const rows = []; let cum = 0, runSl = null;
   plan.forEach((x, i) => {
     const pct = Math.min(x.pct, 100 - cum); if (pct <= 0) return;
     cum += pct; const lastRung = i === plan.length - 1 || cum >= 100;
@@ -882,7 +883,9 @@ function scaleHint() {
     if (!isNaN(x.sl) && x.sl >= x.r) warns.push(`⚠ At 1:${x.r} the stop (${x.sl}R) must be below the target: it will be used as ${+sl.toFixed(2)}R.`);
     if (x.sl < -1) warns.push(`⚠ At 1:${x.r} the stop (${x.sl}R) is beyond the original stop: the original stop (-1R) is used.`);
     const book = lastRung && !hold ? 100 - (cum - pct) : pct;
-    rows.push(`<b>1:${x.r}</b> → book ${+book.toFixed(1)}% of the original shares · SL → ${slTxt(sl)}` +
+    const runs = lastRung && hold && cum < 100;
+    if (runs) runSl = sl;
+    rows.push(`<b>1:${x.r}</b> → book ${+book.toFixed(1)}% of the original shares · ${runs ? '<b>runner\'s stop</b>' : 'SL'} → ${slTxt(sl)}` +
       (lastRung ? '' : ` · next target 1:${plan[i + 1].r}`));
     if (lastRung && !hold) cum = 100;
   });
@@ -890,8 +893,8 @@ function scaleHint() {
     if (!hold) b[b.length - 1] = q;
     return b.map((v, i) => v - (b[i - 1] || 0)).join(' / ') + (hold ? ` → ${q - b[b.length - 1]} runner` : ''); };
   $('#scaleHint').innerHTML = rows.join('<br>') +
-    (left > 0 ? `<br><b>${left}%</b> runner: no target, closes only at its stop, end of day, manual close, kill switch or a day limit.` +
-      ($('#s_runner_trail_enabled').checked ? (() => { const st = Math.max(0.05, +$('#s_runner_trail_step_r').value || 0.5), b = Math.max(...plan.map(x => x.r));
+    (left > 0 ? `<br><b>${left}%</b> runner: no target, stop at <b>${slTxt(runSl ?? 0)}</b> (set in the 1:${plan.length ? plan[plan.length - 1].r : '—'} row), closes only at that stop, end of day, manual close, kill switch or a day limit.` +
+      ($('#s_runner_trail_enabled').checked ? (() => { const st = trailStep($('#s_runner_trail_step_r').value), b = Math.max(...plan.map(x => x.r));
         const f = (v) => +v.toFixed(2); return `<br>Runner stop trails every <b>${st}R</b>: ${f(b + st)}R → SL ${f(b)}R · ${f(b + 2 * st)}R → SL ${f(b + st)}R · ${f(b + 3 * st)}R → SL ${f(b + 2 * st)}R … (never moves back).`; })() : '<br>Runner stop does not trail.')
       : '<br>All shares are booked by the last target.') +
     (warns.length ? `<br><span class="warn-t">${warns.join('<br>')}</span>` : '') +
