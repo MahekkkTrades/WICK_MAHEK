@@ -209,6 +209,7 @@
           <label class="chk"><input type="checkbox" id="s_trade_premarket" /> Also trade pre-market (from 04:00)</label>
           <label class="chk"><input type="checkbox" id="s_use_wick_filter" /> Use wick-size filter (tiers below)</label>
           <label>Min wick $<input type="number" step="0.01" id="s_min_wick" /></label>
+          <div class="muted sm-t warn-t hidden" id="wickWarn"></div>
           <label class="chk"><input type="checkbox" id="s_rth_only" /> Swings from regular hours only</label>
           <label class="chk"><input type="checkbox" id="s_swing_reset_daily" /> Restart swing count each day</label>
           <label class="chk" title="A swing high must be followed by a swing low (and vice versa). A second high before any low is skipped - no box, no trade."><input type="checkbox" id="s_skip_intermediate_swings" /> Skip intermediate swings (high &rarr; low &rarr; high only)</label>
@@ -265,7 +266,7 @@
           <label>Pre-market starts<input type="time" id="s_premarket_start" /></label>
         </div>
         <div class="set-card wide">
-          <h4>Wick filter tiers <small>(box drawn only if wick &lt; max)</small></h4>
+          <h4>Wick filter tiers <small>(box drawn only if wick &lt; max; a price with no row has no limit)</small></h4>
           <table class="tier" id="wickTiers"></table>
           <button class="btn ghost sm" data-addtier="wick_tiers">+ tier</button>
           <h4>Stop-loss offset tiers <small>(beyond box)</small></h4>

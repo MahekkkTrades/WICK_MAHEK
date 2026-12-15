@@ -35,8 +35,11 @@ read and write the same shared history; remove it to keep a private local copy.
 - Render free services sleep after ~15 minutes without visitors; while asleep no trades are
   taken. On wake-up the screener replays today's market data, so today's trades are rebuilt,
   but a whole missed day is not. To keep it awake during market hours, add a free monitor
-  (e.g. UptimeRobot or cron-job.org) that opens `https://<your-app>.onrender.com/api/config`
+  (e.g. UptimeRobot or cron-job.org) that opens `https://<your-app>.onrender.com/healthz`
   every 10 minutes. 750 free hours a month covers one service running all month.
+- Render's free plan includes 5 GB of outgoing data a month, shared by all your services. Without a
+  card on file they stop until the next month once it is used up. The screener sends only what
+  changed, compressed, every 2 seconds (`TICK_SECONDS` sets this), and no prices to hidden tabs.
 - Neon free: 0.5 GB storage (years of paper trades) and it pauses when idle; the screener
   reconnects by itself.
 - Your Databento live licence may allow only one live connection: if localhost and Render stream

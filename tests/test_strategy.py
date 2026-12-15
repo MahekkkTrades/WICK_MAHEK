@@ -252,6 +252,34 @@ def test_swing_next_enters_candle_after_swing_sl_from_entry():
     assert cl["reason"] == "TP" and cl["exit_t"] < T0 + 4 * 300 and cl["r_multiple"] == 1.5
 
 
+def _high_swing(price, wick, **st):
+    e, ev = mk()
+    e.cfg["strategy"].update(wick_tiers=[{"min_price": 0, "max_price": 200, "max_wick": 1},
+                                         {"min_price": 200, "max_price": 500, "max_wick": 2}], min_wick=0, **st)
+    b = price - wick                              # top of the swing candle's body
+    bar(e, "Q", 0, b - 1.0, b - 0.8, b - 1.5, b - 0.9)
+    bar(e, "Q", 1, b - 0.9, b - 0.5, b - 1.2, b - 0.6)
+    bar(e, "Q", 2, b - 0.6, price, b - 0.7, b)
+    bar(e, "Q", 3, b - 0.1, b, b - 2.0, b - 1.8)
+    sw = [p for p in kinds(ev, "swing") if p["kind"] == "high" and p["price"] == price][-1]
+    return sw, [p for p in kinds(ev, "box") if p["kind"] == "high"]
+
+
+def test_wick_limit_200_to_500():
+    sw, box = _high_swing(353.04, 2.12)           # AVGO, Dec 15: $2.12 wick, limit $2
+    assert sw["reason"] == "wick" and not sw["boxed"] and not box
+    sw, box = _high_swing(353.04, 2.0)            # exactly $2 is not under $2
+    assert sw["reason"] == "wick" and not box
+    sw, box = _high_swing(353.04, 1.99)
+    assert sw["boxed"] and box
+
+
+def test_wick_limit_under_200_and_no_tier():
+    assert not _high_swing(150.0, 1.1)[1]
+    assert _high_swing(150.0, 0.3)[1]             # small wicks trade: no hidden minimum
+    assert _high_swing(650.0, 4.0)[1]             # no row for this price: no limit
+
+
 if __name__ == "__main__":
     for n, f in list(globals().items()):
         if n.startswith("test_"):

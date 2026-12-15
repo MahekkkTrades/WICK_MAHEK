@@ -448,7 +448,7 @@ function drawLoop() {
 }
 
 async function loadChart(sym) {
-  S.sel = sym; $('#chartSym').textContent = sym;
+  S.sel = sym; tellServer(); $('#chartSym').textContent = sym;
   $$('.w-row').forEach(r => r.classList.toggle('sel', r.dataset.sym === sym));
   const d = await api('/api/chart/' + sym);
   if (S.sel !== sym) return;
@@ -545,8 +545,8 @@ async function setUniverse(list) {
   if (!S.universe.includes(S.sel) && S.universe.length) loadChart(S.universe[0]);
 }
 function updateWatch(snap) {
-  for (const w of snap) {
-    const prev = S.lastPx[w.symbol];
+  for (const ch of snap) {                    // only the fields that changed (or a whole row)
+    const prev = S.lastPx[ch.symbol], w = { ...S.watch[ch.symbol], ...ch };
     S.watch[w.symbol] = w;
     if (prev != null && w.last != null && w.last !== prev) {
       const row = document.querySelector(`.w-row[data-sym="${w.symbol}"]`);
@@ -554,8 +554,8 @@ function updateWatch(snap) {
     }
     S.lastPx[w.symbol] = w.last;
   }
-  renderWatch();
-  $('#kOpen').textContent = snap.filter(w => w.position).length;
+  if (snap.length) renderWatch();
+  $('#kOpen').textContent = S.universe.filter(x => S.watch[x]?.position).length;
 }
 
 /* ------------------------------------------------------------ log */
@@ -611,7 +611,20 @@ function toast(title, body, cls = '') {
 
 /* ------------------------------------------------------------ trades + reports */
 async function loadTrades() {
-  const rows = await api(`/api/trades?mode=${S.mode}`);
+  const mode = S.mode; S.bookBusy = (S.bookBusy || 0) + 1;
+  try { const rows = await api(`/api/trades?mode=${mode}`); if (mode === S.mode) renderTrades(rows); }
+  finally { S.bookBusy--; }
+}
+/* one trade changed: update it in the list already here instead of downloading the whole book again */
+const renderTradesSoon = coalesce(() => { if (S.bookRows) renderTrades(S.bookRows); }, 400);
+function upsertTrade(d) {
+  if (d.mode !== S.mode) return;
+  if (!S.bookRows || S.bookBusy) { loadTradesSoon(); return; }     // a download is running: it may miss this change
+  const i = S.bookRows.findIndex(x => x.id === d.id);
+  if (i >= 0) S.bookRows[i] = { ...S.bookRows[i], ...d }; else S.bookRows.push(d);
+  renderTradesSoon();
+}
+function renderTrades(rows) {
   rows.sort((a, b) => b.entry_t - a.entry_t);
   $('#tradeRows').innerHTML = rows.map(t => `<tr>
     <td data-v="${t.entry_t}">${tETf(t.entry_t)}</td><td><b>${t.symbol}</b></td><td><span class="badge ${t.side}">${t.side}</span></td><td>${t.qty}</td>
@@ -915,6 +928,15 @@ function halfWarn() {
   w.classList.toggle('hidden', !bad);
   if (bad) w.textContent = `⚠ No new entries after ${cut}, so a smaller size from ${from} never applies. Move "No new entries after" later (e.g. 15:30) or this time earlier.`;
 }
+/* wick rule: say so when it is off, or when the minimum leaves no room under a tier's maximum */
+function wickWarn() {
+  const on = $('#s_use_wick_filter').checked, min = parseFloat($('#s_min_wick').value) || 0, w = $('#wickWarn');
+  const shut = (S.cfg.strategy.wick_tiers || []).filter(t => min >= t.max_wick);
+  const msg = !on ? '⚠ The wick filter is OFF: boxes are drawn and traded whatever the wick size.'
+    : shut.length ? `⚠ Min wick $${min} blocks every trade for prices ${shut.map(t => `$${t.min_price}-${t.max_price}`).join(', ')}. Lower it.` : '';
+  w.classList.toggle('hidden', !msg); w.textContent = msg;
+}
+['#s_use_wick_filter', '#s_min_wick', '#wickTiers'].forEach(id => $(id).addEventListener('input', () => setTimeout(wickWarn)));
 ['#s_half_size_enabled', '#s_half_size_after', '#s_entry_cutoff'].forEach(id => $(id).addEventListener('input', halfWarn));
 function renderSettings() {
   const s = S.cfg.strategy;
@@ -922,7 +944,7 @@ function renderSettings() {
   updateSizingControls(s.sizing_mode || 'risk');
   planTable(); scaleHint(); halfWarn();
   tierTable('#wickTiers', 'wick_tiers', 'max_wick', 'Max wick $');
-  tierTable('#slTiers', 'sl_tiers', 'offset', 'SL offset $');
+  tierTable('#slTiers', 'sl_tiers', 'offset', 'SL offset $'); wickWarn();
   $('#tfBadge').textContent = s.timeframe_min + 'm';
 }
 function updateSizingControls(mode) {
@@ -1006,7 +1028,7 @@ function handle(msg) {
     case 'sectors': setSectors(d); break;
     case 'spx_iv': renderIV(d); break;
     case 'tick': {
-      updateWatch(d.watch); setDay(d.day);
+      updateWatch(d.watch); if (d.day && Object.keys(d.day).length) setDay({ ...S.dayStat, ...d.day });
       const f = $('#optLive').checked ? d.forming[S.sel] : null;
       if (S.watch[S.sel]) setLevels(S.watch[S.sel].levels);
       if (f && S.bars.length && f.time >= S.bars[S.bars.length - 1].time) {
@@ -1054,17 +1076,23 @@ function handle(msg) {
       break;
     case 'trade_open': case 'trade_close': case 'trade_update':
       if (d.symbol === S.sel) { const i = S.trades.findIndex(x => x.id === d.id); if (i >= 0) S.trades[i] = d; else S.trades.push(d); setMarkersSoon(); }
-      loadTradesSoon(); if (msg.type === 'trade_close') loadReportSoon(); break;
+      upsertTrade(d); if (msg.type === 'trade_close') loadReportSoon(); break;
     case 'backtest': btStatus(d); break;
     case 'levels': if (d.symbol === S.sel) setLevels(d.levels); break;
     case 'daylock': setDay(d); break;
   }
 }
+/* the server sends only what this page needs: the open chart's candles, and no prices to a hidden tab */
+let sock = null;
+function tellServer() {
+  if (sock && sock.readyState === 1) sock.send(JSON.stringify({ v: 2, sel: S.sel || null, hidden: document.hidden }));
+}
+document.addEventListener('visibilitychange', tellServer);
 function connect() {
-  const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
+  const ws = sock = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
   ws.onmessage = (e) => handle(JSON.parse(e.data));
   ws.onclose = () => { onStatus({ state: 'error', msg: 'Disconnected from server — retrying…', feed: '' }); setTimeout(connect, 2000); };
-  ws.onopen = () => init(true);
+  ws.onopen = () => { tellServer(); init(true); };
 }
 
 async function init(soft) {

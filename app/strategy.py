@@ -510,8 +510,14 @@ class Engine:
             top, bottom = min(c.o, c.c), c.l
         wick = round(top - bottom, 4)
         max_wick = tier_value(self.s["wick_tiers"], price, "max_wick")
-        ok = (not self.s.get("use_wick_filter", True)) or (
-            max_wick is not None and wick < max_wick and wick >= float(self.s.get("min_wick", 0.0)))
+        # Wick rule: the wick must be under the limit of its price tier. A price with no tier has no limit.
+        ok, wick_why = True, ""
+        if self.s.get("use_wick_filter", True):
+            min_wick = float(self.s.get("min_wick") or 0)
+            if max_wick is not None and wick >= max_wick:
+                ok, wick_why = False, f"wick ${wick:.2f} is not under the ${max_wick:.2f} limit"
+            elif wick < min_wick:
+                ok, wick_why = False, f"wick ${wick:.2f} is under the ${min_wick:.2f} minimum"
         hits = self._touched_levels(st, top, bottom)
         reason = None
         if intermediate:
@@ -520,6 +526,8 @@ class Engine:
             ok, reason = False, f"range-bound (leg {abs(price - st.last_swing_price):.2f} < {need:.2f})"
         elif not ok:
             reason = "wick"
+            self._log(st.symbol, created_t, "SKIP",
+                      f"Swing {kind.upper()} {price:.2f}: {wick_why} - no box, no trade", replay)
         elif self.s.get("require_level_touch", True) and not hits:
             ok, reason = False, "no key level"
         sw = Swing(st.symbol, kind, c.t, price, created_t, wick, ok,

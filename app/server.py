@@ -13,6 +13,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Body
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 
@@ -63,6 +64,10 @@ def load_cfg(store: Store | None = None) -> dict:
     s.setdefault("candle_hold", True)        # candle_next: no target, hold until stop / EOD
     s.setdefault("candle_sl_buffer", 0.01)   # candle_next: stop this far beyond the signal candle
     _clean_trail(s)
+    # one time: settings saved while the wick filter was off get it switched on. The $1 minimum goes
+    # too: with a $1 maximum under $200 it would block every trade there. Later changes are kept.
+    if not s.get("wick_rule_on"):
+        s.update(wick_rule_on=True, use_wick_filter=True, min_wick=0)
     for old in ("scale_first_r", "scale_step_r", "scale_book_pcts"):   # replaced by scale_plan
         s.pop(old, None)
     # daily limits: stop trading (and flatten) once the day is -$500 or +$3000
@@ -111,7 +116,7 @@ class Hub:
         if mode == "auto":
             mode = "live" if self.key.startswith("db-") else "sim"
         self.feed_mode = mode
-        self.clients: set[WebSocket] = set()
+        self.clients: dict[WebSocket, Client] = {}
         self.loop: asyncio.AbstractEventLoop | None = None
         self.queue: asyncio.Queue | None = None
         self.engine: Engine | None = None
@@ -291,33 +296,114 @@ async def pump():
         await broadcast(msg)
 
 
+# ---- live updates. Render's free plan counts every byte sent, so a page gets only what changed:
+# a full snapshot first, then the fields that moved. Hidden tabs get no price ticks (alerts still
+# arrive). Pages from before this change never say "v": 2 and keep getting full snapshots.
+ON_RENDER = bool(os.getenv("RENDER"))
+
+
+def _secs(name: str, default: float) -> float:
+    try:
+        return max(0.25, float(os.getenv(name, "") or default))
+    except ValueError:
+        return default
+
+
+TICK_SEC = _secs("TICK_SECONDS", 2.0 if ON_RENDER else 0.5)
+FULL_SEC = 300                                        # full snapshot now and then, as a safety net
+CHART_ONLY = {"bar", "swing", "box", "levels"}        # the page uses these for the open chart only
+
+
+class Client:
+    """What one open page already has, so only the difference is sent."""
+
+    def __init__(self):
+        self.v, self.sel, self.hidden = 1, None, False
+        self.forget()
+
+    def forget(self):
+        self.watch: dict[str, dict] = {}
+        self.day: dict = {}
+        self.forming = None
+        self.full_at = 0.0
+
+    def hello(self, d: dict):
+        self.v = int(d.get("v") or 1)
+        if "sel" in d:
+            self.sel = d["sel"]
+        if "hidden" in d:
+            if self.hidden and not d["hidden"]:
+                self.forget()                         # back in view: start from a full snapshot
+            self.hidden = bool(d["hidden"])
+
+    def wants(self, msg: dict) -> bool:
+        return self.v < 2 or msg["type"] not in CHART_ONLY or msg["data"].get("symbol") == self.sel
+
+    def tick(self, forming: dict, watch: list[dict], day: dict, now: float) -> dict | None:
+        """The tick to send, or None when nothing changed."""
+        if self.v < 2:
+            return {"forming": forming, "watch": watch, "day": day}
+        if self.hidden:
+            return None
+        full = now - self.full_at >= FULL_SEC
+        if full:
+            self.forget()
+            self.full_at = now
+        rows = []
+        for w in watch:
+            had = self.watch.get(w["symbol"])
+            ch = w if had is None else {k: v for k, v in w.items() if k != "t" and had.get(k) != v}
+            if ch:
+                rows.append(ch if had is None else {"symbol": w["symbol"], **ch})
+                self.watch[w["symbol"]] = w
+        dch = {k: v for k, v in day.items() if k not in self.day or self.day[k] != v}
+        self.day = day
+        f = forming.get(self.sel)
+        fch = {self.sel: f} if f and f != self.forming else {}
+        self.forming = f
+        if not (full or rows or dch or fch):
+            return None
+        return {"full": full, "forming": fch, "watch": rows, "day": dch}
+
+
+def _dumps(msg: dict) -> str:
+    return json.dumps(msg, default=str, separators=(",", ":"))
+
+
+async def _send(ws: WebSocket, text: str):
+    try:
+        await ws.send_text(text)
+    except Exception:
+        hub.clients.pop(ws, None)
+
+
 async def broadcast(msg: dict):
-    if not hub.clients:
-        return
-    text = json.dumps(msg, default=str)
-    dead = []
-    for ws in list(hub.clients):
-        try:
-            await ws.send_text(text)
-        except Exception:
-            dead.append(ws)
-    for ws in dead:
-        hub.clients.discard(ws)
+    text = None
+    for ws, c in list(hub.clients.items()):
+        if c.wants(msg):
+            text = text or _dumps(msg)
+            await _send(ws, text)
 
 
 async def ticker():
-    """Push forming candles + watchlist snapshot twice a second."""
-    n = 0
+    """Push forming candles + watchlist changes every TICK_SEC seconds."""
+    report_at = time.monotonic()
     while True:
-        await asyncio.sleep(0.5)
-        n += 1
+        await asyncio.sleep(TICK_SEC)
         if not hub.engine or not hub.clients:
             continue
-        eng = hub.engine
-        with eng.lock:
-            forming = {s: st.forming.as_dict() for s, st in eng.symbols.items() if st.forming}
-        await broadcast({"type": "tick", "data": {"forming": forming, "watch": eng.snapshot(), "day": eng.day_status()}})
-        if n % 120 == 0:
+        now = time.monotonic()
+        if any(not c.hidden for c in hub.clients.values()):
+            eng = hub.engine
+            with eng.lock:
+                forming = {s: st.forming.as_dict() for s, st in eng.symbols.items() if st.forming}
+            watch, day = eng.snapshot(), eng.day_status()
+            for ws, c in list(hub.clients.items()):
+                data = c.tick(forming, watch, day, now)
+                if data is not None:
+                    await _send(ws, _dumps({"type": "tick", "data": data}))
+        if now - report_at >= 60:
+            report_at = now
             try:
                 hub.auto_report()
             except Exception:
@@ -339,6 +425,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Edge Swing Screener", lifespan=lifespan)
+app.add_middleware(GZipMiddleware, minimum_size=1000, compresslevel=5)
 app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
 
 
@@ -361,15 +448,26 @@ def index():
 @app.websocket("/ws")
 async def ws_endpoint(ws: WebSocket):
     await ws.accept()
-    hub.clients.add(ws)
+    c = hub.clients[ws] = Client()
     await ws.send_text(json.dumps({"type": "status", "data": hub.feed_status}))
     try:
         while True:
-            await ws.receive_text()
+            try:
+                d = json.loads(await ws.receive_text())
+                if isinstance(d, dict):
+                    c.hello(d)
+            except (ValueError, TypeError):
+                pass
     except WebSocketDisconnect:
         pass
     finally:
-        hub.clients.discard(ws)
+        hub.clients.pop(ws, None)
+
+
+@app.get("/healthz")
+def healthz():
+    """Tiny answer for health checks and keep-awake monitors."""
+    return {"ok": True}
 
 
 @app.get("/api/state")
