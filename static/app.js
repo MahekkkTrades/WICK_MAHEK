@@ -835,7 +835,14 @@ function slChoices(r) {
   for (let v = 0.25; v < r - 1e-9; v = +(v + 0.25).toFixed(2)) out.push([v, `${v}R`]);
   return out;
 }
+/* the last target's row when shares are left over: that rest is the runner, its stop is always breakeven */
+function runnerRow() {
+  const p = planRows(), ok = p.filter(x => x.r > 0 && x.pct > 0);
+  if (!$('#s_scale_hold_rest').checked || !ok.length || ok.reduce((a, x) => a + x.pct, 0) >= 100) return -1;
+  return p.indexOf(ok.reduce((a, x) => (x.r >= a.r ? x : a)));
+}
 function slCell(t, i) {
+  if (i === runnerRow()) return '<b title="The shares left after the last target always keep their stop at the entry price">Breakeven</b> <span class="muted">(runner, fixed)</span>';
   const ch = slChoices(+t.r || 0), sl = +t.sl, preset = ch.some(([v]) => v === sl);
   const opts = ch.map(([v, l]) => `<option value="${v}"${preset && v === sl ? ' selected' : ''}>${l}</option>`).join('') +
     `<option value="custom"${preset ? '' : ' selected'}>Custom…</option>`;
@@ -860,7 +867,8 @@ $('#scalePlan').addEventListener('input', (e) => {
   scaleHint();
 });
 // a new target changes which stops make sense: rebuild that row's choices once the edit is done
-$('#scalePlan').addEventListener('change', (e) => { if (e.target.dataset.pf === 'r') planTable(); });
+$('#scalePlan').addEventListener('change', (e) => { if (['r', 'pct'].includes(e.target.dataset.pf)) planTable(); });
+$('#s_scale_hold_rest').addEventListener('change', planTable);
 $('#scalePlan').addEventListener('click', (e) => {
   const i = e.target.dataset.plandel; if (i == null) return;
   const p = planRows(); if (p.length > 1) { p.splice(+i, 1); planTable(); scaleHint(); }
@@ -875,17 +883,15 @@ function scaleHint() {
   if (!on) { $('#scaleHint').innerHTML = `Off: one target at 1:${S.cfg?.strategy?.rr ?? '—'} (RR above), stop never moves.`; return; }
   const plan = planRows().filter(x => x.r > 0 && x.pct > 0).slice().sort((a, b) => a.r - b.r);
   const slTxt = (v) => v <= -1 ? 'original stop' : v === 0 ? 'breakeven' : v < 0 ? `${v}R (below entry)` : `${v}R`;
-  const warns = [];
-  const rows = []; let cum = 0, runSl = null;
+  const warns = [], rr = planRows()[runnerRow()];
+  const rows = []; let cum = 0;
   plan.forEach((x, i) => {
     const pct = Math.min(x.pct, 100 - cum); if (pct <= 0) return;
     cum += pct; const lastRung = i === plan.length - 1 || cum >= 100;
-    const sl = Math.max(-1, Math.min(isNaN(x.sl) ? 0 : x.sl, x.r - 0.01));
-    if (!isNaN(x.sl) && x.sl >= x.r) warns.push(`⚠ At 1:${x.r} the stop (${x.sl}R) must be below the target: it will be used as ${+sl.toFixed(2)}R.`);
-    if (x.sl < -1) warns.push(`⚠ At 1:${x.r} the stop (${x.sl}R) is beyond the original stop: the original stop (-1R) is used.`);
+    const runs = x === rr, sl = runs ? 0 : Math.max(-1, Math.min(isNaN(x.sl) ? 0 : x.sl, x.r - 0.01));
+    if (!runs && x.sl >= x.r) warns.push(`⚠ At 1:${x.r} the stop (${x.sl}R) must be below the target: it will be used as ${+sl.toFixed(2)}R.`);
+    if (!runs && x.sl < -1) warns.push(`⚠ At 1:${x.r} the stop (${x.sl}R) is beyond the original stop: the original stop (-1R) is used.`);
     const book = lastRung && !hold ? 100 - (cum - pct) : pct;
-    const runs = lastRung && hold && cum < 100;
-    if (runs) runSl = sl;
     rows.push(`<b>1:${x.r}</b> → book ${+book.toFixed(1)}% of the original shares · ${runs ? '<b>runner\'s stop</b>' : 'SL'} → ${slTxt(sl)}` +
       (lastRung ? '' : ` · next target 1:${plan[i + 1].r}`));
     if (lastRung && !hold) cum = 100;
@@ -894,7 +900,7 @@ function scaleHint() {
     if (!hold) b[b.length - 1] = q;
     return b.map((v, i) => v - (b[i - 1] || 0)).join(' / ') + (hold ? ` → ${q - b[b.length - 1]} runner` : ''); };
   $('#scaleHint').innerHTML = rows.join('<br>') +
-    (left > 0 ? `<br><b>${left}%</b> runner: no target, stop at <b>${slTxt(runSl ?? 0)}</b> (set in the 1:${plan.length ? plan[plan.length - 1].r : '—'} row), closes only at that stop, end of day, manual close, kill switch or a day limit.` +
+    (left > 0 ? `<br><b>${left}%</b> runner: no target, stop at <b>breakeven</b> (your entry price), closes only at that stop, end of day, manual close, kill switch or a day limit.` +
       ($('#s_runner_trail_enabled').checked ? (() => { const st = trailStep($('#s_runner_trail_step_r').value), b = Math.max(...plan.map(x => x.r));
         const f = (v) => +v.toFixed(2); return `<br>Runner stop trails every <b>${st}R</b>: ${f(b + st)}R → SL ${f(b)}R · ${f(b + 2 * st)}R → SL ${f(b + st)}R · ${f(b + 3 * st)}R → SL ${f(b + 2 * st)}R … (never moves back).`; })() : '<br>Runner stop does not trail.')
       : '<br>All shares are booked by the last target.') +
@@ -957,7 +963,8 @@ $('#saveCfg').onclick = async () => {
   for (const f of FIELDS) { const el = $('#s_' + f); if (!el) continue;
     s[f] = el.type === 'checkbox' ? el.checked : (el.type === 'number' ? parseFloat(el.value) : el.value); }
   s.wick_tiers = S.cfg.strategy.wick_tiers; s.sl_tiers = S.cfg.strategy.sl_tiers;
-  s.scale_plan = planRows().filter(x => x.r > 0 && x.pct > 0).map(x => ({ r: +x.r, pct: +x.pct, sl: isNaN(x.sl) ? 0 : +x.sl })).sort((a, b) => a.r - b.r);
+  const rr = planRows()[runnerRow()];
+  s.scale_plan = planRows().filter(x => x.r > 0 && x.pct > 0).map(x => ({ r: +x.r, pct: +x.pct, sl: x === rr || isNaN(x.sl) ? 0 : +x.sl })).sort((a, b) => a.r - b.r);
   let saved;
   try { saved = await post('/api/config', { strategy: s, restart: true }); }
   catch (err) { $('#saveMsg').textContent = '✗ Not saved: ' + (err.message || err); $('#saveMsg').className = 'sm-t neg'; return; }

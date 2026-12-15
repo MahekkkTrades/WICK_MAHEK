@@ -78,6 +78,7 @@ from zoneinfo import ZoneInfo
 # Scale-out plan: at each target (in R = original risk) book a % of the ORIGINAL position
 # and move the stop to `sl` R (0 = breakeven = entry price, -1 = the original stop).
 # Whatever is left after the last target is a runner with no target (scale_hold_rest):
+# its stop is ALWAYS breakeven (the last row's `sl` is ignored) unless the trail below moves it up;
 # it closes only at its stop, the end of day, a manual close, the kill switch or a daily limit.
 # Runner trailing stop (runner_trail_enabled, runner_trail_step_r = 0.5): every further step the
 # runner gains past the last target moves its stop up one step behind it, e.g. last target 2R:
@@ -755,6 +756,8 @@ class Engine:
                 break
             cum += pct
             out.append({"r": r, "pct": pct, "cum": cum, "sl": max(-1.0, min(sl, r - 0.01))})
+        if out and cum < 100 and self.s.get("scale_hold_rest", True):
+            out[-1]["sl"] = 0.0        # the runner's stop is always breakeven, whatever the row says
         return out or [dict(x, cum=sum(y["pct"] for y in DEFAULT_SCALE_PLAN[:i + 1]))
                        for i, x in enumerate(DEFAULT_SCALE_PLAN)]
 
