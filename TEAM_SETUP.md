@@ -13,10 +13,12 @@ winget install --id Cloudflare.cloudflared
 
 ## 2. Start everything
 
-Double-click **`start_team_server.bat`**. It opens two windows:
+Double-click **`start_team_server.bat`**. It opens two more windows, **EDGE screener** and
+**EDGE tunnel - keep open**. Keep both open.
 
-* **EDGE screener**: the screener itself, on port 8020 (set by `PORT=` in `.env`)
-* **the tunnel**: look for a line like `https://some-words.trycloudflare.com`. That is the team link.
+After about 20 seconds, the first window shows the **team link** in yellow, for example
+`https://some-words.trycloudflare.com`. It is already copied, so just paste it to your teammates.
+It is also saved in **`TEAM_LINK.txt`** in this folder.
 
 The PC must stay on, and both windows must stay open, while the team uses it. Turn off sleep in
 Windows Settings → System → Power.
