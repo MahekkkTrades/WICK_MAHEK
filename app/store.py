@@ -288,6 +288,14 @@ class Store:
             r.update(json.loads(r.pop("extra") or "{}"))
         return rows
 
+    def signals_between(self, mode: str, t0: int, t1: int, limit: int = 3000) -> list[dict]:
+        """The trade log of one book between two times, oldest first (bar replay)."""
+        rows = self._query("SELECT * FROM signals WHERE mode=? AND t>=? AND t<? ORDER BY t, id LIMIT ?",
+                           (mode, int(t0), int(t1), int(limit)))
+        for r in rows:
+            r.update(json.loads(r.pop("extra") or "{}"))
+        return rows
+
     def clear(self, mode: str):
         self._write("DELETE FROM trades WHERE mode=?", (mode,))
         self._write("DELETE FROM signals WHERE mode=?", (mode,))

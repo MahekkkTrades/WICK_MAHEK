@@ -1,27 +1,37 @@
-"""FastAPI server: REST + WebSocket bridge between the engine/feeds and the dashboard."""
+"""FastAPI server: REST + WebSocket bridge between the engine/feeds and the dashboard.
+
+Team mode: every page needs a login. Each user works in a "workspace":
+  * team          - the shared book (mode "live"), the settings everyone sees
+  * u:<name>      - the user's own book (mode "live-<name>") with their own settings and universe
+One market-data feed serves every workspace: it subscribes to all their symbols together and
+`Fanout` hands each record to every workspace engine that trades that symbol.
+"""
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
 import os
 import threading
 import time
+from array import array
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Body
+from fastapi import Body, FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from . import reports, sectors
+from .auth import Auth
 from .spx_iv import SpxIV
 from .feeds import DatabentoFeed, SimFeed, YahooLiveFeed, run_backtest
 from .store import Store
-from .strategy import DEFAULT_SCALE_PLAN, Engine, NY, settle_trade, _hm
+from .strategy import DEFAULT_SCALE_PLAN, Engine, NY, settle_trade, _hm, ny_date
 
 ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / ".env")
@@ -30,6 +40,8 @@ log = logging.getLogger("server")
 
 CFG_PATH = ROOT / "config.json"
 REPORT_DIR = ROOT / "reports"
+TEAM = "team"
+BOOKS = ("live", "sim", "backtest", "yahoo")
 
 
 def _clean_trail(s: dict) -> None:
@@ -41,17 +53,9 @@ def _clean_trail(s: dict) -> None:
     s["runner_trail_step_r"] = round(v, 2) if v >= 0.05 else 0.5
 
 
-def load_cfg(store: Store | None = None) -> dict:
-    cfg = json.loads(CFG_PATH.read_text())
-    if store is not None and store.pg:
-        # shared cloud database: the saved settings live there, so they survive Render
-        # redeploys (which reset config.json to the GitHub copy) and every teammate sees the same
-        saved = store.get_kv("config")
-        if saved:
-            cfg = json.loads(saved)
-        else:
-            store.set_kv("config", json.dumps(cfg))
+def _defaults(cfg: dict) -> dict:
     s = cfg.setdefault("strategy", {})
+    cfg.setdefault("ui", {})
     s.setdefault("skip_intermediate_swings", True)   # strict high/low alternation
     # scale-out plan (% of the ORIGINAL shares): 1R book 50%, SL breakeven -> 1.5R book 25%, SL 1R
     # -> 2R book 15%, SL breakeven -> the last 10% runs with no target until stop / EOD / manual
@@ -90,50 +94,264 @@ def load_cfg(store: Store | None = None) -> dict:
     return cfg
 
 
-def save_cfg(cfg: dict):
-    cfg["universe"] = sorted(dict.fromkeys(x.strip().upper() for x in cfg.get("universe", []) if x.strip()))
-    if hub.store.pg:
-        hub.store.set_kv("config", json.dumps(cfg))
-    try:
-        CFG_PATH.write_text(json.dumps(cfg, indent=2))
-    except OSError:                    # read-only disk on some hosts: the database copy is enough
-        pass
+def load_cfg(store: Store | None = None) -> dict:
+    cfg = json.loads(CFG_PATH.read_text())
+    if store is not None and store.pg:
+        # shared cloud database: the saved settings live there, so they survive redeploys
+        saved = store.get_kv("config")
+        if saved:
+            cfg = json.loads(saved)
+        else:
+            store.set_kv("config", json.dumps(cfg))
+    return _defaults(cfg)
+
+
+class Workspace:
+    """One book: its settings, its engine and the user-facing names of its trade books."""
+
+    def __init__(self, wid: str, cfg: dict):
+        self.id = wid
+        self.cfg = cfg
+        self.engine: Engine | None = None
+        self.owner = wid[2:] if wid.startswith("u:") else None
+        self.backtest_status = {"state": "idle", "msg": ""}
+        self.building = False
+
+    def mode(self, book: str) -> str:
+        """Database book name: 'live' for the team, 'live-<name>' for a user's own book."""
+        book = book if book in BOOKS else "live"
+        return book if self.owner is None else f"{book}-{self.owner}"
+
+    def book(self, mode: str | None) -> str | None:
+        """Database book name back to the page's name ('live-ann' -> 'live')."""
+        if mode and self.owner and mode.endswith("-" + self.owner):
+            return mode[: -len(self.owner) - 1]
+        return mode
+
+    @property
+    def uni(self) -> set:
+        return set(self.cfg.get("universe", []))
+
+    def save(self, store: Store):
+        cfg = self.cfg
+        cfg["universe"] = sorted(dict.fromkeys(x.strip().upper() for x in cfg.get("universe", []) if x.strip()))
+        if self.owner is None:
+            if store.pg:
+                store.set_kv("config", json.dumps(cfg))
+            try:
+                CFG_PATH.write_text(json.dumps(cfg, indent=2))
+            except OSError:                    # read-only disk on some hosts: the database copy is enough
+                pass
+        else:
+            store.set_kv(f"config:{self.owner}", json.dumps(cfg))
+
+
+class Fanout:
+    """What the feed sees as 'the engine': passes every record to each workspace engine that
+    trades the symbol, and keeps today's records so one workspace can be rebuilt (new settings
+    or symbols) without reconnecting the feed for everyone."""
+
+    def __init__(self, hub: "Hub"):
+        self.hub = hub
+        self.lock = threading.RLock()
+        self.seeds: dict[str, tuple[float, float]] = {}
+        self.clear_buffer()
+        self.last_clock = 0
+
+    def clear_buffer(self):
+        self.b_sym, self.b_ts, self.b_px = array("H"), array("q"), array("d")
+        self.sym_ix: dict[str, int] = {}
+        self.sym_names: list[str] = []
+        self.b_day = None
+
+    # attributes the feeds use
+    @property
+    def cfg(self) -> dict:
+        return self.hub.team.cfg
+
+    @property
+    def store(self):
+        e = self.hub.team.engine
+        return e.store if e else self.hub.store
+
+    @store.setter
+    def store(self, v):
+        for ws in self.hub.live_workspaces():
+            ws.engine.store = v
+
+    def _engines(self):
+        return [(ws.uni, ws.engine) for ws in self.hub.live_workspaces()]
+
+    def on_subbar(self, sym, ts, o, h, l, c, v=0.0, replay=False):
+        with self.lock:
+            day = ny_date(ts)
+            if day != self.b_day:
+                if self.b_day is not None and day > self.b_day:
+                    self.clear_buffer()
+                self.b_day = max(day, self.b_day or day)
+            ix = self.sym_ix.get(sym)
+            if ix is None:
+                ix = self.sym_ix[sym] = len(self.sym_names)
+                self.sym_names.append(sym)
+            self.b_sym.append(ix)
+            self.b_ts.append(int(ts))
+            self.b_px.extend((o, h, l, c, v))
+            for uni, eng in self._engines():
+                if sym in uni:
+                    eng.on_subbar(sym, ts, o, h, l, c, v, replay=replay)
+
+    def on_clock(self, now, replay=False):
+        with self.lock:
+            self.last_clock = now
+            for _, eng in self._engines():
+                eng.on_clock(now, replay=replay)
+
+    def flush(self, replay=True):
+        for _, eng in self._engines():
+            eng.flush(replay)
+
+    def reset_stream_state(self):
+        with self.lock:
+            self.clear_buffer()
+            for _, eng in self._engines():
+                eng.reset_stream_state()
+
+    def seed_prev_day(self, sym, high, low):
+        self.seeds[sym] = (high, low)
+        for _, eng in self._engines():
+            eng.seed_prev_day(sym, high, low)
+
+    def keep_trades_from(self, day):
+        for _, eng in self._engines():
+            eng.keep_trades_from(day)
+
+    def _replay(self, eng: Engine, uni: set, i0: int, i1: int):
+        names, bs, bt, bp = self.sym_names, self.b_sym, self.b_ts, self.b_px
+        for i in range(i0, i1):
+            sym = names[bs[i]]
+            if sym in uni:
+                k = i * 5
+                eng.on_subbar(sym, bt[i], bp[k], bp[k + 1], bp[k + 2], bp[k + 3], bp[k + 4], replay=True)
+
+    def rebuild(self, ws: Workspace, eng: Engine):
+        """Run today's records through a new engine, then swap it in. Most of the replay runs
+        without the lock (the buffer only grows); the last few records and the swap run with it."""
+        for sym, (hi, lo) in self.seeds.items():
+            eng.seed_prev_day(sym, hi, lo)
+        uni, i = ws.uni, 0
+        while True:
+            n = len(self.b_ts)
+            if n - i > 20000:
+                self._replay(eng, uni, i, n)
+                i = n
+                continue
+            with self.lock:
+                self._replay(eng, uni, i, len(self.b_ts))
+                if self.last_clock:
+                    eng.on_clock(self.last_clock, replay=True)
+                ws.engine = eng
+            return
 
 
 class Hub:
-    """Owns engine + feed, fans engine events out to websocket clients."""
+    """Owns the feed and the workspaces, fans engine events out to websocket clients."""
 
     def __init__(self):
         self.store = Store(ROOT / "data" / "trades.db")
-        self.cfg = load_cfg(self.store)
+        self.auth = Auth(self.store)
+        self.team = Workspace(TEAM, load_cfg(self.store))
+        self.workspaces: dict[str, Workspace] = {TEAM: self.team}
+        if not self.auth.has_users() and os.getenv("ADMIN_USER") and os.getenv("ADMIN_PASSWORD"):
+            # hosts where nobody can open the page on the machine itself (e.g. Render): admin from env
+            err = self.auth.create(os.getenv("ADMIN_USER"), os.getenv("ADMIN_PASSWORD"), role="admin")
+            log.info("admin account from ADMIN_USER: %s", err or "created")
+        for u in self.auth.public():
+            if u["active"]:
+                self.workspace(f"u:{u['name']}")
         sectors.init_sectors(self.store)
         self.key = os.getenv("DATABENTO_API_KEY", "").strip()
         self.dataset = os.getenv("DATABENTO_DATASET", "XNAS.ITCH").strip()
         self.schema = os.getenv("DATABENTO_SCHEMA", "ohlcv-1s").strip()
-        self.iv = SpxIV(self.store, self.key if self.key.startswith("db-") else "", self.emit)
+        self.iv = SpxIV(self.store, self.key if self.key.startswith("db-") else "", self.emit_all)
         self.history_days = int(os.getenv("HISTORY_DAYS", "2") or 0)
         mode = os.getenv("FEED_MODE", "auto").strip().lower()
         if mode == "auto":
             mode = "live" if self.key.startswith("db-") else "sim"
         self.feed_mode = mode
+        self.trade_mode = "live"
         self.clients: dict[WebSocket, Client] = {}
         self.loop: asyncio.AbstractEventLoop | None = None
         self.queue: asyncio.Queue | None = None
-        self.engine: Engine | None = None
+        self.fan = Fanout(self)
         self.feed = None
+        self.feed_syms: set = set()
         self.feed_status = {"feed": "-", "state": "idle", "msg": ""}
-        self.backtest_status = {"state": "idle", "msg": ""}
         self.restart_lock = threading.Lock()
         self.fallback = os.getenv("FALLBACK_TO_YAHOO", "1").strip() not in ("0", "false", "no")
         self.fallback_reason = ""
         self.last_report_day = None
+        self.day_cache: dict[tuple, dict] = {}
+
+    # ------------------------------------------------------------ workspaces
+    @property
+    def engine(self) -> Engine | None:
+        return self.team.engine
+
+    @property
+    def cfg(self) -> dict:
+        return self.team.cfg
+
+    def workspace(self, wid: str) -> Workspace:
+        ws = self.workspaces.get(wid)
+        if ws is None:
+            name = wid[2:]
+            saved = self.store.get_kv(f"config:{name}")
+            cfg = _defaults(json.loads(saved)) if saved else copy.deepcopy(self.team.cfg)
+            ws = self.workspaces[wid] = Workspace(wid, cfg)
+            if not saved:
+                ws.save(self.store)
+        return ws
+
+    def live_workspaces(self) -> list[Workspace]:
+        return [ws for ws in list(self.workspaces.values()) if ws.engine is not None]
+
+    def union(self) -> list[str]:
+        syms = set()
+        for ws in self.workspaces.values():
+            syms |= ws.uni
+        return sorted(syms)
+
+    def new_engine(self, ws: Workspace) -> Engine:
+        eng = Engine(ws.cfg, self.emitter(ws), store=self.store, mode=ws.mode(self.trade_mode))
+        if self.trade_mode == "live":      # kill switch / stop / manual closes of today, repeated on replay
+            eng.load_controls(self.controls_today(eng.mode))
+        return eng
+
+    def drop_workspace(self, name: str):
+        ws = self.workspaces.pop(f"u:{name}", None)
+        if ws:
+            ws.engine = None
 
     # ------------------------------------------------------------ events
-    def emit(self, kind: str, payload: dict):
-        if payload.get("replay"):
-            return          # replayed history is pushed in bulk via 'resync'
+    def emitter(self, ws: Workspace):
+        def emit(kind: str, payload: dict):
+            if payload.get("replay"):
+                return          # replayed history is pushed in bulk via 'resync'
+            if ws.engine is None:
+                return
+            if "mode" in payload:
+                payload = {**payload, "mode": ws.book(payload["mode"])}
+            if self.loop and self.queue:
+                self.loop.call_soon_threadsafe(self.queue.put_nowait, {"type": kind, "data": payload, "ws": ws.id})
+        return emit
+
+    def emit_all(self, kind: str, payload: dict):
         if self.loop and self.queue:
             self.loop.call_soon_threadsafe(self.queue.put_nowait, {"type": kind, "data": payload})
+
+    def emit_ws(self, ws: Workspace, kind: str, payload: dict):
+        if self.loop and self.queue:
+            self.loop.call_soon_threadsafe(self.queue.put_nowait, {"type": kind, "data": payload, "ws": ws.id})
 
     def on_status(self, st: dict):
         if st.get("feed") == "databento" and self.feed_mode != "live":
@@ -146,12 +364,12 @@ class Hub:
             log.warning("Databento: %s -> falling back to Yahoo 1-minute feed", st.get("msg"))
             threading.Thread(target=self.start_feed, daemon=True).start()
         self.feed_status = st
-        if st.get("state") == "live" and st.get("resync") and self.engine and self.engine.mode == "live":
-            threading.Thread(target=self.close_stale_trades, args=(self.engine,), daemon=True).start()
-        if self.loop and self.queue:
-            self.loop.call_soon_threadsafe(self.queue.put_nowait, {"type": "status", "data": st})
-            if st.get("resync"):
-                self.loop.call_soon_threadsafe(self.queue.put_nowait, {"type": "resync", "data": {}})
+        if st.get("state") == "live" and st.get("resync") and self.trade_mode == "live":
+            for ws in self.live_workspaces():
+                threading.Thread(target=self.close_stale_trades, args=(ws, ws.engine), daemon=True).start()
+        self.emit_all("status", st)
+        if st.get("resync"):
+            self.emit_all("resync", {})
 
     # -------------------------------------------------------------- feed
     def start_feed(self):
@@ -161,41 +379,76 @@ class Hub:
                 old.stop()                       # closes its Databento session at once
                 if old.thread and old.thread is not threading.current_thread():
                     old.thread.join(timeout=15)  # never two live sessions at the same time
-            trade_mode = "live" if self.feed_mode in ("live", "yahoo") else "sim"
-            self.engine = Engine(self.cfg, self.emit, store=self.store, mode=trade_mode)
-            if trade_mode == "live":      # kill switch / stop / manual closes of today, repeated on replay
-                self.engine.load_controls(self.controls_today(trade_mode))
-            syms = self.cfg["universe"]
+            self.trade_mode = "live" if self.feed_mode in ("live", "yahoo") else "sim"
+            self.fan = Fanout(self)
+            for ws in list(self.workspaces.values()):
+                ws.engine = self.new_engine(ws)
+            syms = self.union()
+            self.feed_syms = set(syms)
             if self.feed_mode == "live":
                 if not self.key:
                     self.on_status({"feed": "databento", "state": "error",
                                     "msg": "DATABENTO_API_KEY missing in .env"})
                     return
-                self.feed = DatabentoFeed(self.engine, syms, self.on_status, self.key,
+                self.feed = DatabentoFeed(self.fan, syms, self.on_status, self.key,
                                           self.dataset, self.schema, self.history_days)
             elif self.feed_mode == "yahoo":
-                self.feed = YahooLiveFeed(self.engine, syms, self.on_status, self.fallback_reason)
+                self.feed = YahooLiveFeed(self.fan, syms, self.on_status, self.fallback_reason)
             else:
-                self.store.clear("sim")   # each simulator run is a brand-new random market
-                self.feed = SimFeed(self.engine, syms, self.on_status,
+                for ws in self.workspaces.values():
+                    self.store.clear(ws.mode("sim"))   # each simulator run is a brand-new random market
+                self.feed = SimFeed(self.fan, syms, self.on_status,
                                     speed=float(os.getenv("SIM_SPEED", "1")))
             self.feed.start()
 
+    def rebuild(self, ws: Workspace):
+        """New settings / symbols for one workspace: rebuild only its engine from today's records,
+        unless it needs a symbol the feed doesn't carry yet (then the feed resubscribes for all)."""
+        if not set(self.union()) <= self.feed_syms or not self.feed:
+            if isinstance(self.feed, (SimFeed, YahooLiveFeed)):
+                self.feed_syms = set(self.union())
+                self.feed.set_symbols(sorted(self.feed_syms))
+            else:
+                threading.Thread(target=self.start_feed, daemon=True).start()
+                return
+
+        if ws.building:
+            return
+        ws.building = True
+
+        def job():
+            self.emit_ws(ws, "status", {**self.feed_status, "msg": "Rebuilding your book with the new settings..."})
+            try:
+                old = ws.engine
+                eng = self.new_engine(ws)
+                self.fan.rebuild(ws, eng)
+                if old is not None and old is not eng:
+                    old.emit = lambda *_: None
+                if self.trade_mode == "live":
+                    self.close_stale_trades(ws, eng)
+            except Exception:
+                log.exception("rebuild of %s failed", ws.id)
+            finally:
+                ws.building = False
+                self.emit_ws(ws, "status", self.feed_status)
+                self.emit_ws(ws, "resync", {})
+        threading.Thread(target=job, daemon=True).start()
+
     # ------------------------------------------------ stuck trades after a restart
-    def close_stale_trades(self, eng: Engine):
+    def close_stale_trades(self, ws: Workspace, eng: Engine):
         """Trades still OPEN in the book but not held by the engine were left behind because the
         screener was stopped before the close (or restarted with other settings).
         Earlier days: closed as EOD at that day's last 1-minute price before flatten_time.
         Today: closed as RESTART at the current price."""
         with self.restart_lock:
-            if eng is not self.engine:
+            if eng is not ws.engine:
                 return
             held = {s.position.id for s in eng.symbols.values() if s.position}
             stale = [t for t in self.store.trades(mode=eng.mode) if t["status"] != "CLOSED" and t["id"] not in held]
         if not stale:
             return
         today = datetime.now(NY).strftime("%Y-%m-%d")
-        flat = _hm(self.cfg["strategy"].get("flatten_time", "15:55"))
+        flat = _hm(ws.cfg["strategy"].get("flatten_time", "15:55"))
         done, left = 0, 0
         for day in sorted({t["trade_date"] for t in stale}):
             rows = [t for t in stale if t["trade_date"] == day]
@@ -218,9 +471,9 @@ class Hub:
                                        "side": c["side"], "reason": reason, "pnl": c["pnl"]})
                 done += 1
         self.store.flush()
-        log.info("closed %d trade(s) left open from earlier runs; %d without a price", done, left)
-        if done and self.loop and self.queue:
-            self.loop.call_soon_threadsafe(self.queue.put_nowait, {"type": "resync", "data": {}})
+        log.info("%s: closed %d trade(s) left open from earlier runs; %d without a price", ws.id, done, left)
+        if done:
+            self.emit_ws(ws, "resync", {})
 
     def _day_close(self, day: str, syms: list[str], flat_min: int) -> dict:
         """{symbol: (ts, price)} = last 1-minute close at or before flatten_time on `day`."""
@@ -253,12 +506,12 @@ class Hub:
         except Exception:
             return []
 
-    def control(self, kind: str, symbol: str = "*") -> dict:
-        eng = self.engine
+    def control(self, ws: Workspace, kind: str, symbol: str = "*") -> dict:
+        eng = ws.engine
         if not eng:
             return {"ok": False, "msg": "Screener is not running"}
         ev = eng.add_control(kind, symbol)
-        if eng.mode == "live":
+        if self.trade_mode == "live":
             evs = self.controls_today(eng.mode) + [ev]
             self.store.set_kv(self._ctl_key(eng.mode), json.dumps(evs))
         return {"ok": True, "event": ev, "day": eng.day_status()}
@@ -268,23 +521,24 @@ class Hub:
 
     # ---------------------------------------------------------- reports
     def auto_report(self):
-        """Write daily report file once per trading day after the close."""
+        """Write daily report file once per trading day after the close (every workspace)."""
         d = datetime.now(NY)
         if d.hour * 60 + d.minute < 16 * 60 + 5 or self.last_report_day == d.date():
             return
         self.last_report_day = d.date()
-        mode = self.engine.mode if self.engine else "live"
-        trades = self.store.trades(mode=mode)
-        if not trades:
-            return
         day = d.strftime("%Y-%m-%d")
-        html = reports.html_report([t for t in trades if t["trade_date"] == day] or trades, mode, self.cfg)
-        self.store.set_kv(f"report:{mode}:{day}", html)      # kept in the database (works on Render)
-        try:
-            REPORT_DIR.mkdir(exist_ok=True)
-            (REPORT_DIR / f"report_{mode}_{day}.html").write_text(html, encoding="utf-8")
-        except OSError:
-            pass
+        for ws in self.live_workspaces():
+            mode = ws.engine.mode
+            trades = self.store.trades(mode=mode)
+            if not trades:
+                continue
+            html = reports.html_report([t for t in trades if t["trade_date"] == day] or trades, mode, ws.cfg)
+            self.store.set_kv(f"report:{mode}:{day}", html)      # kept in the database
+            try:
+                REPORT_DIR.mkdir(exist_ok=True)
+                (REPORT_DIR / f"report_{mode}_{day}.html").write_text(html, encoding="utf-8")
+            except OSError:
+                pass
 
 
 hub = Hub()
@@ -296,9 +550,8 @@ async def pump():
         await broadcast(msg)
 
 
-# ---- live updates. Render's free plan counts every byte sent, so a page gets only what changed:
-# a full snapshot first, then the fields that moved. Hidden tabs get no price ticks (alerts still
-# arrive). Pages from before this change never say "v": 2 and keep getting full snapshots.
+# ---- live updates: a page gets a full snapshot first, then only the fields that moved.
+# Hidden tabs get no price ticks (alerts still arrive).
 ON_RENDER = bool(os.getenv("RENDER"))
 
 
@@ -317,7 +570,8 @@ CHART_ONLY = {"bar", "swing", "box", "levels"}        # the page uses these for 
 class Client:
     """What one open page already has, so only the difference is sent."""
 
-    def __init__(self):
+    def __init__(self, user: dict, ws: str):
+        self.user, self.ws = user, ws
         self.v, self.sel, self.hidden = 1, None, False
         self.forget()
 
@@ -337,6 +591,8 @@ class Client:
             self.hidden = bool(d["hidden"])
 
     def wants(self, msg: dict) -> bool:
+        if msg.get("ws") and msg["ws"] != self.ws:
+            return False
         return self.v < 2 or msg["type"] not in CHART_ONLY or msg["data"].get("symbol") == self.sel
 
     def tick(self, forming: dict, watch: list[dict], day: dict, now: float) -> dict | None:
@@ -367,7 +623,7 @@ class Client:
 
 
 def _dumps(msg: dict) -> str:
-    return json.dumps(msg, default=str, separators=(",", ":"))
+    return json.dumps({"type": msg["type"], "data": msg["data"]}, default=str, separators=(",", ":"))
 
 
 async def _send(ws: WebSocket, text: str):
@@ -390,18 +646,24 @@ async def ticker():
     report_at = time.monotonic()
     while True:
         await asyncio.sleep(TICK_SEC)
-        if not hub.engine or not hub.clients:
+        if not hub.clients:
             continue
         now = time.monotonic()
-        if any(not c.hidden for c in hub.clients.values()):
-            eng = hub.engine
-            with eng.lock:
-                forming = {s: st.forming.as_dict() for s, st in eng.symbols.items() if st.forming}
-            watch, day = eng.snapshot(), eng.day_status()
-            for ws, c in list(hub.clients.items()):
-                data = c.tick(forming, watch, day, now)
-                if data is not None:
-                    await _send(ws, _dumps({"type": "tick", "data": data}))
+        views: dict[str, tuple] = {}
+        for sock, c in list(hub.clients.items()):
+            if c.hidden and c.v >= 2:
+                continue
+            ws = hub.workspaces.get(c.ws)
+            eng = ws.engine if ws else None
+            if eng is None:
+                continue
+            if c.ws not in views:
+                with eng.lock:
+                    forming = {s: st.forming.as_dict() for s, st in eng.symbols.items() if st.forming}
+                views[c.ws] = (forming, eng.snapshot(), eng.day_status())
+            data = c.tick(*views[c.ws], now)
+            if data is not None:
+                await _send(sock, _dumps({"type": "tick", "data": data}))
         if now - report_at >= 60:
             report_at = now
             try:
@@ -424,22 +686,223 @@ async def lifespan(app: FastAPI):
         hub.feed.stop()
 
 
-app = FastAPI(title="Edge Swing Screener", lifespan=lifespan)
+app = FastAPI(title="Edge Swing Screener", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(GZipMiddleware, minimum_size=1000, compresslevel=5)
-app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
+
+# ------------------------------------------------------------------ logins
+COOKIE, WS_COOKIE = "edge_sess", "edge_ws"
+OPEN_PATHS = {"/login", "/api/login", "/api/setup", "/healthz", "/favicon.ico"}
+
+
+def _proxied(request) -> bool:
+    """True when the request came through the tunnel / a proxy rather than from this PC."""
+    h = request.headers
+    return any(k in h for k in ("cf-connecting-ip", "x-forwarded-for", "x-real-ip", "forwarded"))
+
+
+def _client_ip(request) -> str:
+    h = request.headers
+    return h.get("cf-connecting-ip") or (h.get("x-forwarded-for") or "").split(",")[0].strip() or \
+        (request.client.host if request.client else "?")
+
+
+def _local(request) -> bool:
+    return not _proxied(request) and (request.client.host if request.client else "") in ("127.0.0.1", "::1", "localhost")
+
+
+def _secure(request) -> bool:
+    return request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
+
+
+def _same_site(h) -> bool:
+    """The request comes from this site's own pages (or has no Origin, e.g. a script on this PC)."""
+    origin = h.get("origin")
+    if not origin:
+        return True
+    o = origin.split("://", 1)[-1]
+    return o in {h.get("host", ""), h.get("x-forwarded-host", "")}
+
+
+def ws_id_for(user: dict, request_cookies) -> str:
+    want = request_cookies.get(WS_COOKIE) or ""
+    if want == TEAM:
+        return TEAM
+    if want == "me" or user["role"] != "admin":
+        return f"u:{user['user']}"
+    return TEAM                                   # the admin starts in the team book
 
 
 @app.middleware("http")
-async def no_stale_pages(request, call_next):
-    """Browsers must re-check the page, JS and CSS on every load (cheap: unchanged files
-    answer 304 via ETag), so a code update shows up on a normal refresh - no Ctrl+F5."""
-    resp = await call_next(request)
+async def guard(request: Request, call_next):
     p = request.url.path
+    if p not in OPEN_PATHS:
+        user = hub.auth.user_for(request.cookies.get(COOKIE))
+        if user is None:
+            if p.startswith("/api/") or p.startswith("/static/"):
+                return JSONResponse({"error": "login needed"}, status_code=401)
+            return RedirectResponse("/login")
+        # changes must come from this site's own pages (no cross-site form posts)
+        if request.method not in ("GET", "HEAD") and not _same_site(request.headers):
+                return JSONResponse({"error": "cross-site request refused"}, status_code=403)
+        request.state.user = user
+        wid = ws_id_for(user, request.cookies)
+        ws = request.state.ws = hub.workspace(wid)
+        if ws.engine is None and hub.feed is not None and not ws.building:
+            hub.rebuild(ws)                       # first visit: build this book from today's data
+    resp = await call_next(request)
+    # browsers must re-check the page, JS and CSS on every load (unchanged files answer 304)
     if p == "/" or (p.startswith("/static/") and not p.startswith("/static/vendor/")):
         resp.headers["Cache-Control"] = "no-cache"
+    resp.headers["X-Frame-Options"] = "DENY"
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["Referrer-Policy"] = "same-origin"
     return resp
 
 
+app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
+
+
+def W(request: Request) -> Workspace:
+    return request.state.ws
+
+
+def can_edit(request: Request) -> bool:
+    u, ws = request.state.user, W(request)
+    return ws.owner is not None or u["team_edit"]
+
+
+def refuse(msg="You can only view the team book. Ask the admin for edit rights, or switch to My book."):
+    return JSONResponse({"ok": False, "msg": msg}, status_code=403)
+
+
+def admin_only(request: Request):
+    return request.state.user["role"] == "admin"
+
+
+@app.get("/login")
+def login_page():
+    return FileResponse(ROOT / "static" / "login.html")
+
+
+@app.post("/api/login")
+def do_login(request: Request, payload: dict = Body(...)):
+    if not hub.auth.has_users():
+        return JSONResponse({"ok": False, "setup": True, "msg": "Make the admin account first"}, status_code=400)
+    token, err = hub.auth.login(payload.get("user", ""), payload.get("password", ""), _client_ip(request))
+    if not token:
+        return JSONResponse({"ok": False, "msg": err}, status_code=401)
+    r = JSONResponse({"ok": True})
+    r.set_cookie(COOKIE, token, max_age=30 * 86400, httponly=True, samesite="lax", secure=_secure(request))
+    return r
+
+
+@app.get("/api/setup")
+def setup_state(request: Request):
+    return {"needed": not hub.auth.has_users(), "local": _local(request)}
+
+
+@app.post("/api/setup")
+def setup(request: Request, payload: dict = Body(...)):
+    """First start: make the admin account. Only from this PC, never through the tunnel."""
+    if hub.auth.has_users():
+        return JSONResponse({"ok": False, "msg": "Already set up - log in instead"}, status_code=400)
+    if not _local(request):
+        return JSONResponse({"ok": False, "msg": "The admin account can only be made on the PC that runs the screener"}, status_code=403)
+    err = hub.auth.create(payload.get("user", ""), payload.get("password", ""), role="admin")
+    if err:
+        return JSONResponse({"ok": False, "msg": err}, status_code=400)
+    token, _ = hub.auth.login(payload["user"], payload["password"], "local")
+    r = JSONResponse({"ok": True})
+    r.set_cookie(COOKIE, token, max_age=30 * 86400, httponly=True, samesite="lax", secure=_secure(request))
+    return r
+
+
+@app.post("/api/logout")
+def logout(request: Request):
+    hub.auth.logout(request.cookies.get(COOKIE))
+    r = JSONResponse({"ok": True})
+    r.delete_cookie(COOKIE)
+    return r
+
+
+@app.get("/api/me")
+def me(request: Request):
+    ws = W(request)
+    return {**request.state.user, "workspace": TEAM if ws.owner is None else "me", "can_edit": can_edit(request)}
+
+
+@app.post("/api/workspace")
+def set_workspace(request: Request, payload: dict = Body(...)):
+    w = "me" if payload.get("workspace") == "me" else TEAM
+    r = JSONResponse({"ok": True, "workspace": w})
+    r.set_cookie(WS_COOKIE, w, max_age=365 * 86400, httponly=True, samesite="lax", secure=_secure(request))
+    return r
+
+
+@app.post("/api/password")
+def change_password(request: Request, payload: dict = Body(...)):
+    name = request.state.user["user"]
+    if not hub.auth.login(name, payload.get("old", ""), _client_ip(request))[0]:
+        return JSONResponse({"ok": False, "msg": "Current password is wrong"}, status_code=400)
+    err = hub.auth.update(name, password=payload.get("new", ""))
+    return JSONResponse({"ok": not err, "msg": err or "Password changed - log in again"}, status_code=400 if err else 200)
+
+
+# ---- admin: users and the user limit
+@app.get("/api/users")
+def users(request: Request):
+    if not admin_only(request):
+        return refuse("Admins only")
+    return {"users": hub.auth.public(), "limit": hub.auth.settings()["user_limit"],
+            "online": sorted({c.user["user"] for c in hub.clients.values()})}
+
+
+@app.post("/api/users")
+def add_user(request: Request, payload: dict = Body(...)):
+    if not admin_only(request):
+        return refuse("Admins only")
+    err = hub.auth.create(payload.get("user", ""), payload.get("password", ""), team_edit=payload.get("team_edit", True))
+    if err:
+        return JSONResponse({"ok": False, "msg": err}, status_code=400)
+    ws = hub.workspace(f"u:{hub.auth.clean_name(payload['user'])}")
+    if hub.feed is not None:
+        hub.rebuild(ws)
+    return {"ok": True}
+
+
+@app.post("/api/users/{name}")
+def edit_user(name: str, request: Request, payload: dict = Body(...)):
+    if not admin_only(request):
+        return refuse("Admins only")
+    err = hub.auth.update(name, password=payload.get("password"), active=payload.get("active"),
+                          team_edit=payload.get("team_edit"))
+    if err:
+        return JSONResponse({"ok": False, "msg": err}, status_code=400)
+    if payload.get("active") is False:
+        hub.drop_workspace(name)
+    return {"ok": True}
+
+
+@app.delete("/api/users/{name}")
+def del_user(name: str, request: Request):
+    if not admin_only(request):
+        return refuse("Admins only")
+    err = hub.auth.delete(name)
+    if err:
+        return JSONResponse({"ok": False, "msg": err}, status_code=400)
+    hub.drop_workspace(name)      # their trades stay in the database (book live-<name>)
+    return {"ok": True}
+
+
+@app.post("/api/user_limit")
+def user_limit(request: Request, payload: dict = Body(...)):
+    if not admin_only(request):
+        return refuse("Admins only")
+    hub.auth.set_limit(int(payload.get("limit", 5)))
+    return {"ok": True, "limit": hub.auth.settings()["user_limit"]}
+
+
+# ------------------------------------------------------------------ pages + live socket
 @app.get("/")
 def index():
     return FileResponse(ROOT / "static" / "index.html")
@@ -447,8 +910,12 @@ def index():
 
 @app.websocket("/ws")
 async def ws_endpoint(ws: WebSocket):
+    user = hub.auth.user_for(ws.cookies.get(COOKIE))
+    if user is None or not _same_site(ws.headers):
+        await ws.close(code=4401)
+        return
     await ws.accept()
-    c = hub.clients[ws] = Client()
+    c = hub.clients[ws] = Client(user, ws_id_for(user, ws.cookies))
     await ws.send_text(json.dumps({"type": "status", "data": hub.feed_status}))
     try:
         while True:
@@ -467,32 +934,37 @@ async def ws_endpoint(ws: WebSocket):
 @app.get("/healthz")
 def healthz():
     """Tiny answer for health checks and keep-awake monitors."""
-    return {"ok": True}
+    return {"ok": True, "app": "edge-screener"}
 
 
 @app.get("/api/state")
-def state():
+def state(request: Request):
+    ws = W(request)
+    eng = ws.engine
+    status = dict(hub.feed_status)
+    if ws.building:
+        status["msg"] = "Rebuilding your book with the new settings..."
     return {
-        "universe": hub.cfg["universe"],
-        "config": hub.cfg,
+        "universe": ws.cfg["universe"],
+        "config": ws.cfg,
         "feed_mode": hub.feed_mode,
         "has_key": bool(hub.key),
         "dataset": hub.dataset,
         "schema": hub.schema,
-        "status": hub.feed_status,
-        "trade_mode": hub.engine.mode if hub.engine else None,
-        "watch": hub.engine.snapshot() if hub.engine else [],
-        "day": hub.engine.day_status() if hub.engine else None,
-        "backtest": hub.backtest_status,
+        "status": status,
+        "trade_mode": ws.book(eng.mode) if eng else None,
+        "watch": eng.snapshot() if eng else [],
+        "day": eng.day_status() if eng else None,
+        "backtest": ws.backtest_status,
+        "me": {**request.state.user, "workspace": TEAM if ws.owner is None else "me", "can_edit": can_edit(request)},
     }
 
 
 @app.get("/api/sector_map")
-def sector_map():
-    """Every symbol -> sector the screener knows (built-in S&P 1500 map + earlier lookups).
-    The page loads it once, so a newly added symbol is placed in its sector instantly."""
-    syms = hub.cfg["universe"]
-    pending = sectors.resolve(syms, lambda found: hub.emit("sectors", found))
+def sector_map(request: Request):
+    """Every symbol -> sector the screener knows (built-in S&P 1500 map + earlier lookups)."""
+    syms = W(request).cfg["universe"]
+    pending = sectors.resolve(syms, lambda found: hub.emit_all("sectors", found))
     return {"map": sectors.full_map(), "pending": pending}
 
 
@@ -514,51 +986,141 @@ def sector_performance():
     return sectors.performance()
 
 
+def _book_rows(ws: Workspace, rows: list[dict]) -> list[dict]:
+    if ws.owner is None:
+        return rows
+    return [{**r, "mode": ws.book(r.get("mode"))} for r in rows]
+
+
 @app.get("/api/chart/{sym}")
-def chart(sym: str):
+def chart(sym: str, request: Request):
+    ws = W(request)
     sym = sym.upper()
     hist = hub.history(sym)
-    data = hub.engine.chart(sym, hist.get("bars")) if hub.engine else {"bars": []}
+    data = ws.engine.chart(sym, hist.get("bars")) if ws.engine else {"bars": []}
+    data["trades"] = _book_rows(ws, data.get("trades", []))
     data["history_swings"] = hist.get("swings", [])
     data["history_boxes"] = hist.get("boxes", [])
     return data
 
 
+@app.get("/api/daychart/{sym}")
+def day_chart(sym: str, day: str, request: Request, mode: str = "live"):
+    """An earlier day's candles (Databento 1-minute, built into the chart timeframe by a fresh
+    engine with this book's settings) plus that day's trades from the book."""
+    ws = W(request)
+    sym = sym.upper()
+    try:
+        d0 = datetime.fromisoformat(day).replace(tzinfo=NY)
+    except ValueError:
+        return {"error": "bad date"}
+    trades = _book_rows(ws, hub.store.trades(ws.mode(mode), day, day, sym))
+    key = (sym, day, ws.cfg["strategy"].get("timeframe_min"))
+    data = hub.day_cache.get(key)
+    if data is None:
+        if not hub.key:
+            return {"error": "needs the Databento key for earlier days"}
+        try:
+            import databento as db
+            start = d0 - timedelta(days=4 if d0.weekday() == 0 else 2)
+            end = min(d0 + timedelta(days=1), datetime.now(NY) - timedelta(minutes=20))
+            df = db.Historical(hub.key).timeseries.get_range(
+                dataset=hub.dataset, schema="ohlcv-1m", symbols=[sym],
+                start=start.isoformat(), end=end.isoformat()).to_df()
+        except Exception as e:
+            return {"error": f"Databento: {e}"}
+        if df is None or df.empty:
+            return {"error": "no candles for that day"}
+        eng = Engine(copy.deepcopy(ws.cfg), lambda *_: None, store=None, mode="history")
+        for ts, row in zip(df.sort_index().index, df.sort_index().itertuples(index=False)):
+            eng.on_subbar(sym, int(ts.timestamp()), float(row.open), float(row.high), float(row.low),
+                          float(row.close), float(row.volume), replay=True)
+        eng.flush()
+        c = eng.chart(sym)
+        keep = d0.timestamp() - 86400 * 3
+        data = {"bars": [b for b in c["bars"] if b["time"] >= keep],
+                "swings": c["swings"], "boxes": c["boxes"], "levels": c.get("levels") or {}}
+        if len(hub.day_cache) > 60:
+            hub.day_cache.clear()
+        hub.day_cache[key] = data
+    return {**data, "trades": trades}
+
+
+@app.get("/api/replay_day")
+def replay_day(day: str, request: Request, mode: str = "live"):
+    """Everything the bar replay needs for one day of this book: trades, the trade log and
+    each symbol's candle closes (for open P&L at the replay time)."""
+    ws = W(request)
+    m = ws.mode(mode)
+    trades = _book_rows(ws, hub.store.trades(m, day, day))
+    try:
+        d0 = datetime.fromisoformat(day).replace(tzinfo=NY)
+    except ValueError:
+        return {"trades": [], "signals": [], "closes": {}}
+    t0, t1 = int(d0.timestamp()), int((d0 + timedelta(days=1)).timestamp())
+    sigs = _book_rows(ws, hub.store.signals_between(m, t0, t1))
+    closes = {}
+    eng = ws.engine
+    if eng:
+        for sym in {t["symbol"] for t in trades}:
+            bars = eng.chart(sym, hub.history(sym).get("bars")).get("bars", [])
+            closes[sym] = [[b["time"], b["close"]] for b in bars if t0 <= b["time"] < t1]
+    return {"trades": trades, "signals": sigs, "closes": closes}
+
+
+@app.get("/api/drawings/{sym}")
+def get_drawings(sym: str, request: Request):
+    raw = hub.store.get_kv(f"draw:{request.state.user['user']}:{sym.upper()}")
+    return json.loads(raw) if raw else []
+
+
+@app.put("/api/drawings/{sym}")
+def put_drawings(sym: str, request: Request, payload: list = Body(...)):
+    if len(payload) > 500:
+        return JSONResponse({"ok": False, "msg": "too many drawings"}, status_code=400)
+    hub.store.set_kv(f"draw:{request.state.user['user']}:{sym.upper()}", json.dumps(payload)[:400_000])
+    return {"ok": True}
+
+
 @app.post("/api/universe")
-def set_universe(payload: dict = Body(...)):
+def set_universe(request: Request, payload: dict = Body(...)):
+    ws = W(request)
+    if not can_edit(request):
+        return refuse()
     syms = [s.strip().upper() for s in payload.get("symbols", []) if s.strip()]
     syms = sorted(dict.fromkeys(syms))          # A-Z, no duplicates
-    hub.cfg["universe"] = syms
-    save_cfg(hub.cfg)
-    if isinstance(hub.feed, SimFeed):
-        hub.feed.set_symbols(syms)
-    else:
-        threading.Thread(target=hub.start_feed, daemon=True).start()  # resubscribe + replay today
-    # sectors: known ones come back now; unknown ones are looked up and pushed when found
-    pending = sectors.resolve(syms, lambda found: hub.emit("sectors", found))
+    ws.cfg["universe"] = syms
+    ws.save(hub.store)
+    hub.rebuild(ws)
+    pending = sectors.resolve(syms, lambda found: hub.emit_all("sectors", found))
     return {"universe": syms, "sectors": sectors.known(syms), "pending": pending}
 
 
 @app.get("/api/config")
-def get_cfg():
-    return hub.cfg
+def get_cfg(request: Request):
+    return W(request).cfg
 
 
 @app.post("/api/config")
-def set_cfg(payload: dict = Body(...)):
-    if "strategy" in payload:
-        hub.cfg["strategy"].update(payload["strategy"])
-        _clean_trail(hub.cfg["strategy"])
+def set_cfg(request: Request, payload: dict = Body(...)):
+    ws = W(request)
     if "ui" in payload:
-        hub.cfg["ui"].update(payload["ui"])
-    save_cfg(hub.cfg)
-    if payload.get("restart"):
-        threading.Thread(target=hub.start_feed, daemon=True).start()
-    return hub.cfg
+        ws.cfg.setdefault("ui", {}).update(payload["ui"])
+    if "strategy" in payload:
+        if not can_edit(request):
+            return refuse()
+        ws.cfg["strategy"].update(payload["strategy"])
+        _clean_trail(ws.cfg["strategy"])
+    ws.save(hub.store)
+    if payload.get("restart") and can_edit(request):
+        hub.rebuild(ws)
+    return ws.cfg
 
 
 @app.post("/api/feed")
-def set_feed(payload: dict = Body(...)):
+def set_feed(request: Request, payload: dict = Body(...)):
+    if not admin_only(request):
+        return refuse("Only the admin can switch the data feed (it is shared by everyone)")
     mode = payload.get("mode", "sim")
     if mode == "live" and not hub.key:
         return {"ok": False, "msg": "Add DATABENTO_API_KEY to .env and restart the app"}
@@ -568,94 +1130,113 @@ def set_feed(payload: dict = Body(...)):
 
 
 @app.post("/api/kill")
-def kill_switch():
+def kill_switch(request: Request):
     """Close every open position at the last price, right now."""
-    return hub.control("KILL")
+    if not can_edit(request):
+        return refuse()
+    return hub.control(W(request), "KILL")
 
 
 @app.post("/api/stopday")
-def stop_day(payload: dict = Body(default={})):
-    """stop=true: no new trades for the rest of today (open positions keep running).
-    stop=false: resume."""
-    return hub.control("STOP" if payload.get("stop", True) else "RESUME")
+def stop_day(request: Request, payload: dict = Body(default={})):
+    """stop=true: no new trades for the rest of today (open positions keep running). stop=false: resume."""
+    if not can_edit(request):
+        return refuse()
+    return hub.control(W(request), "STOP" if payload.get("stop", True) else "RESUME")
 
 
 @app.post("/api/close/{sym}")
-def close_pos(sym: str):
-    eng = hub.engine
+def close_pos(sym: str, request: Request):
+    if not can_edit(request):
+        return refuse()
+    ws = W(request)
+    eng = ws.engine
     st = eng.symbols.get(sym.upper()) if eng else None
     if not st or not st.position:
         return {"ok": False}
-    return hub.control("MANUAL", sym.upper())
+    return hub.control(ws, "MANUAL", sym.upper())
 
 
 @app.get("/api/trades")
-def trades(mode: str | None = None, start: str | None = None, end: str | None = None,
+def trades(request: Request, mode: str | None = None, start: str | None = None, end: str | None = None,
            symbol: str | None = None):
-    return hub.store.trades(mode, start, end, symbol)
+    ws = W(request)
+    return _book_rows(ws, hub.store.trades(ws.mode(mode or "live"), start, end, symbol))
 
 
 @app.get("/api/signals")
-def signals(limit: int = 300, mode: str | None = None):
-    return hub.store.signals(limit, mode)
+def signals(request: Request, limit: int = 300, mode: str | None = None):
+    ws = W(request)
+    return _book_rows(ws, hub.store.signals(limit, ws.mode(mode or "live")))
 
 
 @app.get("/api/report")
-def report(mode: str = "live", start: str | None = None, end: str | None = None):
-    out = reports.full(hub.store.trades(mode, start, end))
+def report(request: Request, mode: str = "live", start: str | None = None, end: str | None = None):
+    ws = W(request)
+    m = ws.mode(mode)
+    out = reports.full(hub.store.trades(m, start, end))
     # every day of the book for the day picker (one request instead of two)
-    out["days"] = sorted({d["period"] for d in (reports.grouped(hub.store.trades(mode), "daily") if (start or end) else out["daily"])}, reverse=True)
+    out["days"] = sorted({d["period"] for d in (reports.grouped(hub.store.trades(m), "daily") if (start or end) else out["daily"])}, reverse=True)
     return out
 
 
 @app.get("/api/report.html")
-def report_html(mode: str = "live", start: str | None = None, end: str | None = None):
-    html = reports.html_report(hub.store.trades(mode, start, end), mode, hub.cfg)
-    fn = f"edge_report_{mode}_{datetime.now():%Y%m%d_%H%M}.html"
+def report_html(request: Request, mode: str = "live", start: str | None = None, end: str | None = None):
+    ws = W(request)
+    m = ws.mode(mode)
+    html = reports.html_report(hub.store.trades(m, start, end), m, ws.cfg)
+    fn = f"edge_report_{m}_{datetime.now():%Y%m%d_%H%M}.html"
     return HTMLResponse(html, headers={"Content-Disposition": f'attachment; filename="{fn}"'})
 
 
 @app.get("/api/trades.csv")
-def trades_csv(mode: str = "live", start: str | None = None, end: str | None = None):
-    fn = f"{hub.store.csv_path(mode).stem}_{datetime.now():%Y%m%d_%H%M}.csv"   # sanitised name
+def trades_csv(request: Request, mode: str = "live", start: str | None = None, end: str | None = None):
+    ws = W(request)
+    m = ws.mode(mode)
+    fn = f"{hub.store.csv_path(m).stem}_{datetime.now():%Y%m%d_%H%M}.csv"   # sanitised name
     if start or end:   # filtered export: build it on the fly
-        return Response(reports.to_csv(hub.store.trades(mode, start, end)), media_type="text/csv",
+        return Response(reports.to_csv(hub.store.trades(m, start, end)), media_type="text/csv",
                         headers={"Content-Disposition": f'attachment; filename="{fn}"'})
-    # full book: refresh the stored data/paper_trades_<mode>.csv and send that file
-    return FileResponse(hub.store.write_csv(mode), media_type="text/csv", filename=fn)
+    return FileResponse(hub.store.write_csv(m), media_type="text/csv", filename=fn)
 
 
 @app.post("/api/reset")
-def reset(payload: dict = Body(...)):
-    hub.store.clear(payload.get("mode", "sim"))
+def reset(request: Request, payload: dict = Body(...)):
+    ws = W(request)
+    if ws.owner is None and not admin_only(request):
+        return refuse("Only the admin can reset a team book")
+    hub.store.clear(ws.mode(payload.get("mode", "sim")))
     return {"ok": True}
 
 
 @app.post("/api/backtest")
-def backtest(payload: dict = Body(...)):
-    if hub.backtest_status.get("state") == "running":
+def backtest(request: Request, payload: dict = Body(...)):
+    ws = W(request)
+    if ws.owner is None and not can_edit(request):
+        return refuse()
+    if ws.backtest_status.get("state") == "running":
         return {"ok": False, "msg": "Backtest already running"}
-    syms = payload.get("symbols") or hub.cfg["universe"]
+    syms = payload.get("symbols") or ws.cfg["universe"]
     start, end = payload["start"], payload["end"]
     use_key = hub.key if payload.get("source", "auto") != "sim" else None
+    bmode = ws.mode("backtest")
 
     def prog(st):
-        hub.backtest_status = st
-        if hub.loop and hub.queue:
-            hub.loop.call_soon_threadsafe(hub.queue.put_nowait, {"type": "backtest", "data": st})
+        ws.backtest_status = st
+        hub.emit_ws(ws, "backtest", st)
 
     def job():
         t0 = time.time()
         try:
             if payload.get("source") == "yahoo":
                 from . import yahoo
-                res = yahoo.backtest(hub.cfg, hub.store, syms, start, end, prog)
+                res = yahoo.backtest(ws.cfg, hub.store, syms, start, end, prog, mode=bmode)
                 if not res.get("ok"):
                     prog({"state": "error", "msg": res["msg"]})
                     return
             else:
-                res = run_backtest(hub.cfg, hub.store, syms, start, end, use_key, hub.dataset, prog)
-            s = reports.stats(hub.store.trades("backtest"))
+                res = run_backtest(ws.cfg, hub.store, syms, start, end, use_key, hub.dataset, prog, mode=bmode)
+            s = reports.stats(hub.store.trades(bmode))
             prog({"state": "done", "msg": f"Done in {time.time() - t0:.1f}s ({res.get('source', '')}) - "
                                          f"{s['trades']} trades, win rate {s['win_rate']}%, net ${s['net_pnl']:,.2f}",
                   "summary": s})

@@ -31,8 +31,21 @@
   <div class="top-actions">
     <div class="clock" id="clock">--:--:-- ET</div>
     <button class="btn ghost" id="soundBtn" title="Voice + sound alerts">🔇 Sound off</button>
+    <button class="btn ghost" id="replayBtn" title="Bar replay: pick a candle, then play the chart, P&amp;L and trade log forward from that moment (Shift+→ steps one candle)">⏪ Replay</button>
     <button class="btn ghost" id="stopBtn" title="Stop taking new trades for the rest of today (open positions keep their stop and target)">⏸ Stop today</button>
     <button class="btn danger" id="killBtn" title="KILL SWITCH: close ALL open positions right now at the market">⛔ KILL SWITCH</button>
+    <div class="me-wrap">
+      <button class="btn ghost" id="meBtn" type="button" title="Your account and which book you are looking at">👤 <span id="meName">—</span> · <span id="meBook" class="me-book">—</span> <span id="meRO" class="ro-badge hidden" title="You can look at the team book but not change it">view only</span> ▾</button>
+      <div class="me-menu hidden" id="meMenu">
+        <div class="mm-h">Book</div>
+        <button data-ws="me" type="button">📒 My book <small>your own settings, symbols and paper trades</small></button>
+        <button data-ws="team" type="button">👥 Team book <small>the shared book everyone sees</small></button>
+        <div class="mm-sep"></div>
+        <button class="admin-only hidden" data-act="users" type="button">🛡 Users &amp; user limit</button>
+        <button data-act="pw" type="button">🔑 Change password</button>
+        <button data-act="logout" type="button">⎋ Log out</button>
+      </div>
+    </div>
     <select id="themeSel" class="select" title="Theme">
       <option value="light">☀️ Daylight</option>
       <option value="midnight">🌌 Midnight</option>
@@ -101,6 +114,21 @@
       <div id="chart"></div>
       <canvas id="overlay"></canvas>
       <div class="pos-card hidden" id="posCard"></div>
+      <div class="view-banner hidden" id="viewBanner"><span id="viewTxt"></span><button class="btn primary sm" id="viewBack" type="button">↩ Back to live chart</button></div>
+      <div class="replay-bar hidden" id="replayBar">
+        <span id="rpHint" class="rp-hint">✂ Click a candle to start the replay there <button class="btn ghost sm" id="rpHintExit" type="button">Cancel</button></span>
+        <span id="rpCtl" class="rp-ctl hidden">
+          <button class="rp-b" id="rpPick" type="button" title="Choose another start candle">✂</button>
+          <button class="rp-b" id="rpBack" type="button" title="One candle back">⏮</button>
+          <button class="rp-b big" id="rpPlay" type="button" title="Play / pause (Shift+↓)">▶</button>
+          <button class="rp-b" id="rpStep" type="button" title="One candle forward (Shift+→)">⏭</button>
+          <select id="rpSpeed" class="select sm" title="Candles per second">
+            <option value="0.5">0.5x</option><option value="1" selected>1x</option><option value="2">2x</option><option value="3">3x</option><option value="5">5x</option><option value="10">10x</option>
+          </select>
+          <span class="rp-time" id="rpTime">—</span>
+          <button class="btn danger sm" id="rpExit" type="button" title="Back to the live screener as it is now">✕ Exit replay</button>
+        </span>
+      </div>
       <div class="sw-info" id="swInfo"></div>
     </div>
   </section>
@@ -289,6 +317,21 @@
   </section>
 </main>
 <div id="toasts"></div>
+<div class="modal hidden" id="usersModal">
+  <div class="modal-box">
+    <div class="modal-h"><b>🛡 Users</b><button class="icon-btn" id="usersClose" type="button">✕</button></div>
+    <div class="u-limit">User limit <input id="uLimit" type="number" min="1" max="100" class="select sm" style="width:70px" /> <button class="btn ghost sm" id="uLimitSave" type="button">Save</button> <span class="muted" id="uCount"></span></div>
+    <form id="uAdd" class="u-add">
+      <input id="uName" placeholder="username (letters, digits, _)" required autocomplete="off" />
+      <input id="uPw" type="text" placeholder="password (8+ characters)" required minlength="8" autocomplete="off" />
+      <label class="chk"><input type="checkbox" id="uTeam" checked /> can edit the team book</label>
+      <button class="btn primary sm" type="submit">＋ Add user</button>
+    </form>
+    <div id="usersBody"></div>
+    <div class="muted" style="margin-top:10px;font-size:12px">Each user gets their own book with their own settings, symbols and paper trades, and can also open the team book. All books share one live data feed.</div>
+  </div>
+</div>
+<script src="/static/draw.js"></script>
 <script src="/static/app.js"></script>
 </body>
 </html>

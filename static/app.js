@@ -156,13 +156,18 @@ const tETf = (t) => etFull.format(new Date(t * 1000));
 const eqDay = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', month: 'short', day: '2-digit' });
 const eqDT = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', weekday: 'short', year: 'numeric', month: 'short', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
 const eqFull = (t) => eqDT.format(new Date(t * 1000)) + ' ET';
-const api = async (url, opt) => { const r = await fetch(url, opt); if (!r.ok) throw new Error(await r.text()); return r.json(); };
+const api = async (url, opt) => {
+  const r = await fetch(url, opt);
+  if (r.status === 401) { location.href = '/login'; throw new Error('login needed'); }
+  if (!r.ok) { const t = await r.text(); let m = t; try { m = JSON.parse(t).msg || t; } catch { } throw new Error(m); }
+  return r.json();
+};
 const post = (url, body) => api(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
 const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
 const tf = () => (S.cfg?.strategy?.timeframe_min || 5) * 60;
 
 /* ------------------------------------------------------------ chart */
-let chart, candle, volS, ema9S, ema21S, eqChart, eqSeries, eqBars;
+let chart, candle, volS, ema9S, ema21S, eqChart, eqSeries, eqBars, DR = null;
 const eqColors = () => { const up = css('--up'), dn = css('--down');
   return { topLineColor: up, topFillColor1: hexA(up, .32), topFillColor2: hexA(up, .04), bottomLineColor: dn, bottomFillColor1: hexA(dn, .04), bottomFillColor2: hexA(dn, .32) }; };
 const overlay = $('#overlay'), octx = overlay.getContext('2d');
@@ -271,7 +276,8 @@ function setLevels(lv) {
 let priceLines = [];
 function setPosition() {
   priceLines.forEach(l => candle.removePriceLine(l)); priceLines = [];
-  const w = S.watch[S.sel]; const p = w && w.position;
+  if (S.viewDay || R.picking) { $('#posCard').classList.add('hidden'); return; }
+  const w = R.on ? { last: priceAt(S.sel, rT()), position: S.trades.find(t => t.status !== 'CLOSED') } : S.watch[S.sel]; const p = w && w.position;
   const card = $('#posCard');
   if (!p) { card.classList.add('hidden'); return; }
   priceLines.push(candle.createPriceLine({ price: p.entry, color: css('--accent'), lineWidth: 1, lineStyle: 0, title: `${p.side} entry` }));
@@ -284,7 +290,7 @@ function setPosition() {
     <div>SL <b class="neg">${fmt(p.sl)}</b>${p.stage ? ` (${p.sl_r === 0 ? 'breakeven' : p.sl_r <= -1 ? 'original stop' : p.sl_r + 'R'})` : ''} · ${noTarget(p) ? '<b class="pos">no target</b> (held until stop / end of day)' : isRunner(p) ? `<b class="pos">runner</b> (${runnerTxt(p)})` : `TP <b class="pos">${fmt(p.tp)}</b> (${p.rr}R)`} · risk ${fmt(p.risk_per_share)}/sh</div>
     ${p.stage ? `<div>Booked ${p.qty - p.qty_open} sh at ${p.stage} target${p.stage > 1 ? 's' : ''}: <b class="pos">${money(p.realized)}</b></div>` : ''}
     <div>Open P&L <b class="${upnl >= 0 ? 'pos' : 'neg'}">${money(upnl)}</b> (${fmt(per / p.risk_per_share)}R)</div>
-    <button class="btn danger sm" style="margin-top:6px" onclick="closePos('${S.sel}')">Close now</button>`;
+    ${R.on ? '<div class="muted">⏪ replay</div>' : `<button class="btn danger sm" style="margin-top:6px" onclick="closePos('${S.sel}')">Close now</button>`}`;
 }
 window.closePos = async (s) => { await post('/api/close/' + s); };
 
@@ -385,7 +391,7 @@ function drawLoop() {
     const used = b.status === 'triggered';
     if (!live && !used && !showFaded) continue;
     const tr = used ? S.trades.find(t => t.box_id === b.id) : null;
-    if (curOnly && used && (!tr || tr.exit_t)) continue;    // earlier trades' boxes hidden
+    if (curOnly && used && (!tr || tr.exit_t) && !(tr && tr.id === S.focusTrade)) continue;    // earlier trades' boxes hidden
     const x1 = xOf(b.t), x2 = live || (tr && !tr.exit_t) ? plotW : xOf((tr && tr.exit_t) || b.end_t || lastT);
     const y1 = candle.priceToCoordinate(b.top), y2 = candle.priceToCoordinate(b.bottom);
     if (x1 == null || x2 == null || y1 == null || y2 == null) continue;
@@ -415,7 +421,7 @@ function drawLoop() {
       octx.fillStyle = bg; octx.beginPath(); octx.roundRect ? octx.roundRect(x, y - 9, w, 18, 5) : octx.rect(x, y - 9, w, 18); octx.fill();
       octx.fillStyle = fg; octx.fillText(txt, x + 6, y + 4); return w;
     };
-    for (const t of (curOnly ? S.trades.filter(x => !x.exit_t) : S.trades)) {
+    for (const t of (curOnly ? S.trades.filter(x => !x.exit_t || x.id === S.focusTrade) : S.trades)) {
       const x1 = xOf(t.entry_t), x2 = t.exit_t ? xOf(t.exit_t) : plotW;
       const ye = candle.priceToCoordinate(t.entry), ys = candle.priceToCoordinate(t.sl), nt = noTarget(t), yt = nt ? ye : candle.priceToCoordinate(t.tp);
       if (x1 == null || x2 == null || ye == null || ys == null || yt == null) continue;
@@ -444,16 +450,27 @@ function drawLoop() {
       pill(`${t.side} ${t.qty} @ ${fmt(t.entry)}${res}`, x1 + 4, t.side === 'LONG' ? ye + 13 : ye - 13, 'rgba(15,23,42,.92)', t.exit_t ? (t.pnl >= 0 ? up : dn) : '#fff');
     }
   }
+  if (DR) DR.render(octx, plotW, H - chart.timeScale().height());
+  drawExtras(plotW, H);
   octx.restore();
 }
 
 async function loadChart(sym) {
+  const keepT = R.on ? rT() : null;
+  if (S.viewDay) { S.viewDay = null; $('#viewBanner').classList.add('hidden'); }
+  if (sym !== S.sel) S.focusTrade = null;
   S.sel = sym; tellServer(); $('#chartSym').textContent = sym;
   $$('.w-row').forEach(r => r.classList.toggle('sel', r.dataset.sym === sym));
   const d = await api('/api/chart/' + sym);
   if (S.sel !== sym) return;
   S.bars = d.bars || []; S.swings = d.swings || []; S.boxes = d.boxes || []; S.trades = d.trades || [];
   S.hSwings = d.history_swings || []; S.hBoxes = d.history_boxes || [];
+  if (DR) DR.load(sym);
+  if (keepT) {                       // symbol changed during a replay: same moment on the new chart
+    R.full = { bars: S.bars.slice(), swings: S.swings.slice(), boxes: S.boxes.slice(), trades: S.trades.slice(), hSwings: S.hSwings.slice(), hBoxes: S.hBoxes.slice() };
+    const i = R.full.bars.findIndex(b => b.time + tf() >= keepT); R.ci = i < 0 ? R.full.bars.length - 1 : i;
+    levelKey = ''; setLevels(d.levels); replayApply(); return;
+  }
   candle.setData(S.bars); setVolume(); setEma(); setMarkers(); setPosition(); levelKey = ''; setLevels(d.levels);
   // A dragged/zoomed price axis switches auto-scale off and keeps the old symbol's price range,
   // so a new symbol would open on an empty area. Always re-centre on the new symbol's prices.
@@ -465,6 +482,217 @@ async function loadChart(sym) {
       chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, i0), to: S.bars.length + 4 });
     } else chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, S.bars.length - 120), to: S.bars.length + 8 });
     chart.timeScale().scrollToRealTime();
+  }
+}
+
+/* ------------------------------------------------------------ bar replay (TradingView style)
+   The chart, the day's P&L, the trade log and the trade list are shown as they were at the
+   replay time. Live data keeps arriving underneath; Exit replay puts the live screen back. */
+const R = { on: false, picking: false, ci: 0, playing: false, speed: 1, timer: 0, full: null, day: null, dayData: null, hoverX: null };
+const frozen = () => R.on || R.picking || !!S.viewDay;
+const nyDayOf = (t) => etDate.format(new Date(t * 1000));
+const etHour = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hour: '2-digit', hourCycle: 'h23' });
+function nyTs(day, min) {           // epoch seconds of day (YYYY-MM-DD) at min minutes after midnight New York time
+  const noon = Date.parse(day + 'T12:00:00Z');
+  return Date.parse(day + 'T00:00:00Z') / 1000 + (12 - +etHour.format(new Date(noon))) * 3600 + min * 60;
+}
+const rT = () => R.full && R.full.bars[R.ci] ? R.full.bars[R.ci].time + tf() : 0;    // close time of the last candle shown
+function fillsUpTo(t, T) {
+  let amt = 0, n = 0, k = 0; const s = t.side === 'LONG' ? 1 : -1;
+  for (const part of (t.fills || '').split(';')) {
+    const m = part.trim().match(/^(\d\d):(\d\d) @ ([\d.]+) x (\d+)/); if (!m) continue;
+    if (nyTs(t.trade_date, +m[1] * 60 + +m[2]) > T) break;
+    amt += (+m[3] - t.entry) * s * +m[4]; n += +m[4]; k++;
+  }
+  return { amt, n, k };
+}
+function tradeAt(t, T) {            // the trade as it stood at time T (null = not entered yet)
+  if (t.entry_t > T) return null;
+  if (t.exit_t && t.exit_t <= T) return t;
+  const f = fillsUpTo(t, T);
+  return { ...t, status: 'OPEN', exit_t: null, exit: null, reason: null, pnl: 0, r_multiple: 0,
+    realized: +f.amt.toFixed(2), stage: f.k, qty_open: t.qty - f.n, sl: f.k ? t.sl : (t.sl0 || t.sl), fills: '' };
+}
+function boxAt(b, T) {
+  if ((b.created_t || b.t) > T) return null;
+  if (b.end_t && b.end_t <= T) return b;
+  return { ...b, status: 'active', end_t: null };
+}
+function priceAt(sym, T) {
+  if (sym === S.sel && R.full) { const b = R.full.bars[R.ci]; return b ? b.close : null; }
+  const arr = R.dayData?.closes?.[sym]; if (!arr || !arr.length) return null;
+  let px = null; for (const [t, c] of arr) { if (t + tf() > T) break; px = c; } return px;
+}
+async function replayDay(T) {
+  const day = nyDayOf(T - 1);
+  if (R.day === day && R.dayData) return;
+  R.day = day; R.dayData = null;
+  try { R.dayData = await api(`/api/replay_day?day=${day}&mode=${encodeURIComponent(S.tradeMode)}`); }
+  catch { R.dayData = { trades: [], signals: [], closes: {} }; }
+}
+function replayApply() {
+  if (!R.on || !R.full) return;
+  const F = R.full, T = rT();
+  S.bars = F.bars.slice(0, R.ci + 1);
+  S.swings = F.swings.filter(s => (s.confirmed_t || s.t) <= T);
+  S.hSwings = F.hSwings.filter(s => (s.confirmed_t || s.t) <= T);
+  S.boxes = F.boxes.map(b => boxAt(b, T)).filter(Boolean);
+  S.hBoxes = F.hBoxes.map(b => boxAt(b, T)).filter(Boolean);
+  S.trades = F.trades.map(t => tradeAt(t, T)).filter(Boolean);
+  swCache.key = '';
+  candle.setData(S.bars); setVolume(); setEma(); setMarkers();
+  setPosition();
+  $('#rpTime').textContent = eqFull(T);
+  $('#rpPlay').innerHTML = R.playing ? '⏸' : '▶';
+  replayBook();
+}
+function replayBook() {             // P&L tiles, trade log and trade list at the replay time
+  const T = rT(), dd = R.dayData; if (!dd) return;
+  const rows = (dd.trades || []).map(t => tradeAt(t, T)).filter(Boolean);
+  const closed = rows.filter(t => t.status === 'CLOSED'), open = rows.filter(t => t.status !== 'CLOSED');
+  let bw = 0, bl = 0, ow = 0, ol = 0;
+  for (const t of closed) t.pnl >= 0 ? bw += t.pnl : bl += t.pnl;
+  for (const t of open) {
+    const r = t.realized || 0; r >= 0 ? bw += r : bl += r;
+    const px = priceAt(t.symbol, T);
+    if (px != null) { const u = (px - t.entry) * (t.side === 'LONG' ? 1 : -1) * (t.qty_open ?? t.qty); u >= 0 ? ow += u : ol += u; }
+  }
+  const wins = closed.filter(t => t.pnl > 0).length;
+  const put = (id, v) => { const e = $(id); e.textContent = money(v); e.className = v > 0 ? 'pos' : v < 0 ? 'neg' : ''; };
+  put('#kBooked', bw + bl); put('#kOpenPl', ow + ol); put('#kDay', bw + bl + ow + ol);
+  $('#kBookedWL').innerHTML = `<span class="pos">+${money(bw)}</span> <span class="neg">${money(bl)}</span>`;
+  $('#kOpenWL').innerHTML = `<span class="pos">+${money(ow)}</span> <span class="neg">${money(ol)}</span>`;
+  $('#kLimits').textContent = '⏪ replay ' + tET(T);
+  $('#kOpen').textContent = open.length;
+  $('#kTrades').innerHTML = `${closed.length} <small><span class="pos">${wins}W</span>/<span class="neg">${closed.length - wins}L</span></small>`;
+  $('#kWin').textContent = closed.length ? Math.round(wins / closed.length * 1000) / 10 + '%' : '—';
+  renderTrades(rows.map(t => ({ ...t })), true);
+  renderLog();
+}
+function replayLogs() { const T = rT(); return (R.dayData?.signals || []).filter(s => s.t <= T); }
+function replayStep(n = 1) {
+  if (!R.on) return;
+  const last = R.full.bars.length - 1;
+  if (R.ci >= last) { replayPause(); toast('⏪ Replay', 'Reached the last candle'); return; }
+  R.ci = Math.min(last, R.ci + n);
+  const T = rT();
+  if (nyDayOf(T - 1) !== R.day) { replayDay(T).then(replayApply); return; }
+  replayApply();
+  const ts = chart.timeScale(), vr = ts.getVisibleLogicalRange();
+  if (vr && R.ci > vr.to - 6) ts.scrollToPosition(6, false);     // keep the newest candle in view
+}
+function replayPause() { R.playing = false; clearInterval(R.timer); R.timer = 0; if (R.on) $('#rpPlay').innerHTML = '▶'; }
+function replayPlay() {
+  if (!R.on) return;
+  if (R.playing) { replayPause(); return; }
+  R.playing = true; $('#rpPlay').innerHTML = '⏸';
+  R.timer = setInterval(() => replayStep(1), 1000 / R.speed);
+}
+function replayStart() {             // button: choose where the replay starts
+  if (S.viewDay && !S.bars.length) return;
+  replayPause();
+  R.picking = true; R.on = false;
+  $('#chartWrap').classList.add('rp-picking');
+  $('#replayBar').classList.remove('hidden');
+  $('#rpHint').classList.remove('hidden'); $('#rpCtl').classList.add('hidden');
+  $('#replayBtn').classList.add('on');
+}
+async function replayBegin(time) {   // a candle was clicked: replay from there
+  R.picking = false; $('#chartWrap').classList.remove('rp-picking');
+  if (!R.full) R.full = { bars: S.bars.slice(), swings: S.swings.slice(), boxes: S.boxes.slice(), trades: S.trades.slice(), hSwings: S.hSwings.slice(), hBoxes: S.hBoxes.slice() };
+  let i = R.full.bars.findIndex(b => b.time >= time); if (i < 0) i = R.full.bars.length - 1;
+  R.ci = Math.max(0, i); R.on = true;
+  $('#rpHint').classList.add('hidden'); $('#rpCtl').classList.remove('hidden');
+  $('#posCard').classList.add('hidden');
+  await replayDay(rT());
+  replayApply();
+}
+async function replayExit() {
+  replayPause();
+  R.on = false; R.picking = false; R.full = null; R.day = null; R.dayData = null;
+  $('#chartWrap').classList.remove('rp-picking');
+  $('#replayBar').classList.add('hidden'); $('#replayBtn').classList.remove('hidden', 'on');
+  if (S.viewDay) await openDayChart(S.sel, S.viewDay); else await init(true);   // back to the screen as it was
+}
+$('#replayBtn').onclick = () => (R.on || R.picking) ? replayExit() : replayStart();
+$('#rpPlay').onclick = replayPlay;
+$('#rpStep').onclick = () => { replayPause(); replayStep(1); };
+$('#rpBack').onclick = () => { replayPause(); if (R.ci > 0) { R.ci--; replayApply(); } };
+$('#rpPick').onclick = () => { replayPause(); R.on = false; R.picking = true; $('#chartWrap').classList.add('rp-picking'); $('#rpHint').classList.remove('hidden'); $('#rpCtl').classList.add('hidden');
+  const F = R.full; if (F) { S.bars = F.bars; candle.setData(S.bars); } };
+$('#rpSpeed').onchange = (e) => { R.speed = +e.target.value; if (R.playing) { replayPause(); replayPlay(); } };
+$('#rpExit').onclick = replayExit;
+$('#rpHintExit').onclick = replayExit;
+addEventListener('keydown', (e) => {
+  if (!R.on || /INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName || '')) return;
+  if (e.shiftKey && e.key === 'ArrowRight') { e.preventDefault(); replayPause(); replayStep(1); }
+  else if (e.shiftKey && e.key === 'ArrowDown') { e.preventDefault(); replayPlay(); }
+});
+/* picking the replay start: a click on the chart (drawing tools stay out of the way) */
+const chartBusy = (e, x) => {
+  if (!R.picking) return false;
+  e.stopPropagation(); e.preventDefault();
+  const l = chart.timeScale().coordinateToLogical(x);
+  const bars = R.full ? R.full.bars : S.bars;
+  const b = l == null ? null : bars[Math.max(0, Math.min(bars.length - 1, Math.round(l)))];
+  if (b) replayBegin(b.time);
+  return true;
+};
+$('#chartWrap').addEventListener('pointermove', (e) => { if (R.picking) { const r = $('#chartWrap').getBoundingClientRect(); R.hoverX = e.clientX - r.left; } }, true);
+$('#chartWrap').addEventListener('pointerleave', () => { R.hoverX = null; });
+
+/* ------------------------------------------------------------ open a trade on the chart */
+S.focusTrade = null; S.viewDay = null;
+let flash = null;
+async function openDayChart(sym, day) {     // an earlier day: candles from Databento, trades from the book
+  $('#viewBanner').classList.remove('hidden');
+  $('#viewTxt').textContent = `Loading ${sym} · ${day}…`;
+  const d = await api(`/api/daychart/${encodeURIComponent(sym)}?day=${day}&mode=${encodeURIComponent(S.mode)}`);
+  if (d.error) { $('#viewTxt').textContent = `${sym} · ${day}: ${d.error}`; return false; }
+  S.viewDay = day; S.sel = sym; $('#chartSym').textContent = sym;
+  S.bars = d.bars || []; S.swings = d.swings || []; S.boxes = d.boxes || []; S.trades = d.trades || [];
+  S.hSwings = []; S.hBoxes = []; swCache.key = '';
+  candle.setData(S.bars); setVolume(); setEma(); setMarkers(); levelKey = ''; setLevels(d.levels || {});
+  $('#posCard').classList.add('hidden');
+  $('#viewTxt').textContent = `Viewing ${sym} on ${day} (earlier day)`;
+  DR.load(sym);
+  return true;
+}
+async function openTrade(sym, t, id) {
+  if (!sym || !t) return;
+  if (R.on || R.picking) await replayExit();
+  if (S.viewDay || sym !== S.sel) { S.viewDay = null; $('#viewBanner').classList.add('hidden'); await loadChart(sym); }
+  const day = nyDayOf(t), haveDay = S.bars.some(b => nyDayOf(b.time) === day);
+  if (!haveDay && !(await openDayChart(sym, day))) return;
+  S.focusTrade = id || null;
+  const i = S.bars.findIndex(b => b.time + tf() > t);
+  if (i >= 0) {
+    chart.priceScale('right').applyOptions({ autoScale: true });
+    chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, i - 45), to: i + 45 });
+  }
+  flash = { t, until: Date.now() + 2500 };
+  if (window.innerWidth < 900) $('#chartWrap').scrollIntoView({ behavior: 'smooth' });
+}
+$('#viewBack').onclick = async () => { S.viewDay = null; S.focusTrade = null; $('#viewBanner').classList.add('hidden'); if (R.on || R.picking) await replayExit(); else await loadChart(S.sel); };
+$('#tradeRows').addEventListener('click', (e) => {
+  if (e.target.closest('button')) return;
+  const tr = e.target.closest('tr[data-sym]'); if (tr) openTrade(tr.dataset.sym, +tr.dataset.t, tr.dataset.id);
+});
+$('#logList').addEventListener('click', (e) => {
+  const it = e.target.closest('.log-item[data-sym]'); if (!it) return;
+  openTrade(it.dataset.sym, +it.dataset.t, it.dataset.id || null);
+});
+function drawExtras(plotW, H) {      // replay cursor + the "this trade" flash
+  if (R.picking && R.hoverX != null && R.hoverX < plotW) {
+    octx.strokeStyle = css('--accent'); octx.lineWidth = 1.5; octx.setLineDash([5, 4]);
+    octx.beginPath(); octx.moveTo(R.hoverX, 0); octx.lineTo(R.hoverX, H); octx.stroke(); octx.setLineDash([]);
+    octx.font = '700 11px Inter, sans-serif'; octx.fillStyle = css('--accent'); octx.fillText('✂ start replay here', R.hoverX + 6, 18);
+  }
+  if (flash && Date.now() < flash.until) {
+    const x = xOf(flash.t); if (x != null) {
+      const a = 0.25 + 0.25 * Math.sin(Date.now() / 120);
+      octx.fillStyle = hexA(css('--accent'), a); octx.fillRect(x - 6, 0, 12, H);
+    }
   }
 }
 
@@ -561,11 +789,11 @@ function updateWatch(snap) {
 /* ------------------------------------------------------------ log */
 function logItem(s) {
   const side = s.side || '';
-  return `<div class="log-item ${s.kind} ${side}"><div class="top"><span><b>${s.symbol}</b> <span class="kind">${s.kind}</span></span><span>${tETf(s.t)} ET</span></div>${s.msg}</div>`;
+  return `<div class="log-item ${s.kind} ${side}" data-sym="${esc(s.symbol || '')}" data-t="${s.t}" title="Click to open on the chart"><div class="top"><span><b>${s.symbol}</b> <span class="kind">${s.kind}</span></span><span>${tETf(s.t)} ET</span></div>${s.msg}</div>`;
 }
 function renderLog() {
   const f = $('#logFilter').value;
-  const items = S.logs.filter(s => f === 'all' || (f === 'trades' ? (s.kind === 'ENTRY' || s.kind === 'EXIT' || s.kind === 'SCALE' || s.kind === 'LOCK') : s.kind === f));
+  const items = (R.on ? replayLogs().reverse() : S.logs).filter(s => f === 'all' || (f === 'trades' ? (s.kind === 'ENTRY' || s.kind === 'EXIT' || s.kind === 'SCALE' || s.kind === 'LOCK') : s.kind === f));
   $('#logList').innerHTML = items.slice(0, 250).map(logItem).join('') || '<div class="muted" style="padding:10px">Waiting for swing boxes & touches…</div>';
 }
 $('#logFilter').addEventListener('change', renderLog);
@@ -612,31 +840,32 @@ function toast(title, body, cls = '') {
 /* ------------------------------------------------------------ trades + reports */
 async function loadTrades() {
   const mode = S.mode; S.bookBusy = (S.bookBusy || 0) + 1;
-  try { const rows = await api(`/api/trades?mode=${mode}`); if (mode === S.mode) renderTrades(rows); }
+  try { const rows = await api(`/api/trades?mode=${encodeURIComponent(mode)}`); if (mode === S.mode && !R.on) renderTrades(rows); }
   finally { S.bookBusy--; }
 }
 /* one trade changed: update it in the list already here instead of downloading the whole book again */
 const renderTradesSoon = coalesce(() => { if (S.bookRows) renderTrades(S.bookRows); }, 400);
 function upsertTrade(d) {
   if (d.mode !== S.mode) return;
+  if (R.on) return;                                                 // replay shows the past; Exit replay reloads
   if (!S.bookRows || S.bookBusy) { loadTradesSoon(); return; }     // a download is running: it may miss this change
   const i = S.bookRows.findIndex(x => x.id === d.id);
   if (i >= 0) S.bookRows[i] = { ...S.bookRows[i], ...d }; else S.bookRows.push(d);
   renderTradesSoon();
 }
-function renderTrades(rows) {
+function renderTrades(rows, replay) {
   rows.sort((a, b) => b.entry_t - a.entry_t);
-  $('#tradeRows').innerHTML = rows.map(t => `<tr>
+  $('#tradeRows').innerHTML = rows.map(t => `<tr data-sym="${esc(t.symbol)}" data-t="${t.entry_t}" data-id="${esc(t.id)}" class="${t.id === S.focusTrade ? 'focus' : ''}" title="Click to open this trade on the chart">
     <td data-v="${t.entry_t}">${tETf(t.entry_t)}</td><td><b>${t.symbol}</b></td><td><span class="badge ${t.side}">${t.side}</span></td><td>${t.qty}</td>
     <td>${fmt(t.entry)}</td><td class="neg">${fmt(t.sl)}</td><td class="pos">${noTarget(t) ? 'hold' : fmt(t.tp)}</td><td>${fmt(t.risk_per_share)}</td>
     <td>${t.exit != null ? fmt(t.exit) : '—'}</td><td>${t.reason || '<b class="pos">OPEN</b>'}${t.stage ? ` <span class="muted" title="${(t.fills || '').replace(/"/g, '')}">· ${t.stage} tgt</span>` : ''}</td>
     <td title="${(t.fills || '').replace(/"/g, '')}">${t.stage ? `${t.qty - (t.status === 'OPEN' ? t.qty_open : 0)}/${t.qty} · ${money(t.realized || 0)}` : '—'}</td>
     <td data-v="${t.status === 'CLOSED' ? t.pnl : ''}" class="${t.pnl > 0 ? 'pos' : t.pnl < 0 ? 'neg' : ''}">${t.status === 'CLOSED' ? money(t.pnl) : '—'}</td>
     <td data-v="${t.status === 'CLOSED' ? t.r_multiple : ''}" class="${t.r_multiple > 0 ? 'pos' : t.r_multiple < 0 ? 'neg' : ''}">${t.status === 'CLOSED' ? (t.r_multiple >= 0 ? '+' : '') + fmt(t.r_multiple) + 'R' : ''}</td>
-    <td>${t.status === 'OPEN' && t.mode === S.tradeMode ? `<button class="btn danger sm" onclick="closePos('${t.symbol}')">Close</button>` : ''}</td></tr>`).join('')
+    <td>${t.status === 'OPEN' && t.mode === S.tradeMode && !replay ? `<button class="btn danger sm" onclick="closePos('${t.symbol}')">Close</button>` : ''}</td></tr>`).join('')
     || '<tr><td colspan="14" class="muted" style="text-align:center;padding:20px">No paper trades in this book yet.</td></tr>';
   applySort($('#tradeTable'));
-  S.bookRows = rows;
+  if (!replay) S.bookRows = rows;
 }
 const repQs = () => `mode=${S.mode}` + (S.repDay ? `&start=${S.repDay}&end=${S.repDay}` : '');
 /* ---------------- sortable tables: click a column name -> high to low, click again -> low to high */
@@ -1024,13 +1253,15 @@ function handle(msg) {
   const d = msg.data;
   switch (msg.type) {
     case 'status': onStatus(d); break;
-    case 'resync': init(true); break;
+    case 'resync': if (!frozen()) init(true); break;
     case 'sectors': setSectors(d); break;
     case 'spx_iv': renderIV(d); break;
     case 'tick': {
-      updateWatch(d.watch); if (d.day && Object.keys(d.day).length) setDay({ ...S.dayStat, ...d.day });
+      updateWatch(d.watch);
+      if (d.day && Object.keys(d.day).length) { if (R.on) S.dayStat = { ...S.dayStat, ...d.day }; else setDay({ ...S.dayStat, ...d.day }); }
+      if (frozen()) break;
       const f = $('#optLive').checked ? d.forming[S.sel] : null;
-      if (S.watch[S.sel]) setLevels(S.watch[S.sel].levels);
+      if (S.watch[S.sel] && !frozen()) setLevels(S.watch[S.sel].levels);
       if (f && S.bars.length && f.time >= S.bars[S.bars.length - 1].time) {
         if (f.time > S.bars[S.bars.length - 1].time) S.bars.push(f); else S.bars[S.bars.length - 1] = f;
         candle.update(f);
@@ -1040,20 +1271,20 @@ function handle(msg) {
       break;
     }
     case 'bar':
-      if (d.symbol === S.sel) {
+      if (d.symbol === S.sel && !frozen()) {
         const b = d.bar, n = S.bars.length;
         if (n && S.bars[n - 1].time === b.time) S.bars[n - 1] = b; else if (!n || b.time > S.bars[n - 1].time) S.bars.push(b);
         candle.update(b); setEma();
       }
       break;
     case 'swing':
-      if (d.symbol === S.sel) { const i = S.swings.findIndex(x => x.t === d.t && x.kind === d.kind); if (i >= 0) S.swings[i] = d; else S.swings.push(d); setMarkersSoon(); }
+      if (d.symbol === S.sel && !frozen()) { const i = S.swings.findIndex(x => x.t === d.t && x.kind === d.kind); if (i >= 0) S.swings[i] = d; else S.swings.push(d); setMarkersSoon(); }
       break;
     case 'box':
-      if (d.symbol === S.sel) { const i = S.boxes.findIndex(x => x.id === d.id); if (i >= 0) S.boxes[i] = d; else S.boxes.push(d); }
+      if (d.symbol === S.sel && !frozen()) { const i = S.boxes.findIndex(x => x.id === d.id); if (i >= 0) S.boxes[i] = d; else S.boxes.push(d); }
       break;
     case 'signal':
-      S.logs.unshift(d); if (S.logs.length > 600) S.logs.length = 400; renderLogSoon();
+      S.logs.unshift(d); if (S.logs.length > 600) S.logs.length = 400; if (!R.on) renderLogSoon();
       if (d.kind === 'BOX') beep(520, .08, 1);
       if (d.kind === 'ENTRY') {
         beep(d.side === 'LONG' ? 880 : 440, .14, 3);
@@ -1075,11 +1306,11 @@ function handle(msg) {
       }
       break;
     case 'trade_open': case 'trade_close': case 'trade_update':
-      if (d.symbol === S.sel) { const i = S.trades.findIndex(x => x.id === d.id); if (i >= 0) S.trades[i] = d; else S.trades.push(d); setMarkersSoon(); }
+      if (d.symbol === S.sel && !frozen()) { const i = S.trades.findIndex(x => x.id === d.id); if (i >= 0) S.trades[i] = d; else S.trades.push(d); setMarkersSoon(); }
       upsertTrade(d); if (msg.type === 'trade_close') loadReportSoon(); break;
     case 'backtest': btStatus(d); break;
-    case 'levels': if (d.symbol === S.sel) setLevels(d.levels); break;
-    case 'daylock': setDay(d); break;
+    case 'levels': if (d.symbol === S.sel && !frozen()) setLevels(d.levels); break;
+    case 'daylock': if (R.on) S.dayStat = d; else setDay(d); break;
   }
 }
 /* the server sends only what this page needs: the open chart's candles, and no prices to a hidden tab */
@@ -1091,7 +1322,7 @@ document.addEventListener('visibilitychange', tellServer);
 function connect() {
   const ws = sock = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
   ws.onmessage = (e) => handle(JSON.parse(e.data));
-  ws.onclose = () => { onStatus({ state: 'error', msg: 'Disconnected from server — retrying…', feed: '' }); setTimeout(connect, 2000); };
+  ws.onclose = (e) => { if (e.code === 4401) { location.href = '/login'; return; } onStatus({ state: 'error', msg: 'Disconnected from server — retrying…', feed: '' }); setTimeout(connect, 2000); };
   ws.onopen = () => { tellServer(); init(true); };
 }
 
@@ -1101,6 +1332,7 @@ async function init(soft) {
   // while Strategy Settings has unsaved edits, keep them: only the rest of the page refreshes
   S.cfg = cfgDirty && S.cfg ? { ...st.config, strategy: S.cfg.strategy } : st.config;
   S.universe = st.universe; S.tradeMode = st.trade_mode || 'sim';
+  if (st.me) { S.me = st.me; renderMe(); }
   if (soft && prevTM && prevTM !== S.tradeMode) { S.mode = S.tradeMode; $('#modeSel').value = S.mode; }
   $('#feedInfo').textContent = `${st.has_key ? 'Databento key ✓' : 'No Databento key – simulator'} · ${st.dataset} · ${st.schema} · ${S.cfg.strategy.timeframe_min}m Swing indicator (${S.cfg.strategy.swing_left}/${S.cfg.strategy.swing_right}) · ${({ swing_next: 'candle-after-swing (hindsight)', market_next: 'next-candle-open', candle_next: 'higher-high / lower-low next-candle-open', next_candle: 'next-candle touch' })[S.cfg.strategy.entry_mode] || 'first-touch'} entry · RR 1:${S.cfg.strategy.rr}`;
   $('#feedDesc').innerHTML = `Current: <b>${st.feed_mode.toUpperCase()}</b><br>Dataset ${st.dataset} (${st.schema})${st.has_key ? '' : '<br><span class="neg">Add DATABENTO_API_KEY in .env for live data</span>'}`;
@@ -1114,8 +1346,87 @@ async function init(soft) {
   if (st.backtest && st.backtest.state !== 'idle') btStatus(st.backtest);
 }
 
+
+/* ------------------------------------------------------------ team: who am I, which book, users (admin) */
+function renderMe() {
+  const m = S.me; if (!m) return;
+  $('#meName').textContent = m.user;
+  $('#meBook').textContent = m.workspace === 'me' ? 'My book' : 'Team book';
+  $('#meBook').className = 'me-book ' + (m.workspace === 'me' ? 'mine' : 'team');
+  $('#meRO').classList.toggle('hidden', !!m.can_edit);
+  $$('#meMenu [data-ws]').forEach(b => b.classList.toggle('on', b.dataset.ws === m.workspace));
+  $$('#meMenu .admin-only').forEach(b => b.classList.toggle('hidden', m.role !== 'admin'));
+}
+$('#meBtn').onclick = (e) => { e.stopPropagation(); $('#meMenu').classList.toggle('hidden'); };
+document.addEventListener('click', (e) => { if (!e.target.closest('#meMenu')) $('#meMenu').classList.add('hidden'); });
+$('#meMenu').addEventListener('click', async (e) => {
+  const b = e.target.closest('button'); if (!b) return;
+  if (b.dataset.ws) {
+    if (b.dataset.ws === S.me.workspace) return;
+    await post('/api/workspace', { workspace: b.dataset.ws });
+    location.reload();
+  } else if (b.dataset.act === 'logout') { await post('/api/logout'); location.href = '/login'; }
+  else if (b.dataset.act === 'pw') {
+    const old = prompt('Current password'); if (!old) return;
+    const nw = prompt('New password (at least 8 characters)'); if (!nw) return;
+    try { const r = await post('/api/password', { old, new: nw }); toast('Password', r.msg); setTimeout(() => location.href = '/login', 1200); }
+    catch (err) { toast('Password', err.message, 'SHORT'); }
+  } else if (b.dataset.act === 'users') openUsers();
+  $('#meMenu').classList.add('hidden');
+});
+async function openUsers() {
+  $('#usersModal').classList.remove('hidden');
+  let d; try { d = await api('/api/users'); } catch (e) { $('#usersBody').innerHTML = `<div class="neg">${esc(e.message)}</div>`; return; }
+  const n = d.users.filter(u => u.role !== 'admin').length;
+  $('#uLimit').value = d.limit;
+  $('#uCount').textContent = `${n} of ${d.limit} teammate accounts used`;
+  $('#usersBody').innerHTML = `<table class="grid"><thead><tr><th>User</th><th>Role</th><th>Online</th><th>Can log in</th><th>Can edit team book</th><th></th></tr></thead><tbody>` +
+    d.users.map(u => `<tr data-u="${esc(u.name)}"><td><b>${esc(u.name)}</b></td><td>${u.role}</td><td>${d.online.includes(u.name) ? '<span class="pos">● online</span>' : '<span class="muted">—</span>'}</td>
+      <td>${u.role === 'admin' ? '✓' : `<input type="checkbox" data-f="active" ${u.active ? 'checked' : ''}>`}</td>
+      <td>${u.role === 'admin' ? '✓' : `<input type="checkbox" data-f="team_edit" ${u.team_edit ? 'checked' : ''}>`}</td>
+      <td>${u.role === 'admin' ? '' : `<button class="btn ghost sm" data-a="pw">Reset password</button> <button class="btn danger sm" data-a="del">Remove</button>`}</td></tr>`).join('') + '</tbody></table>';
+}
+$('#usersClose').onclick = () => $('#usersModal').classList.add('hidden');
+$('#usersModal').addEventListener('click', (e) => { if (e.target.id === 'usersModal') $('#usersModal').classList.add('hidden'); });
+$('#usersBody').addEventListener('change', async (e) => {
+  const cb = e.target.closest('input[data-f]'); if (!cb) return;
+  const u = cb.closest('tr').dataset.u;
+  try { await post('/api/users/' + encodeURIComponent(u), { [cb.dataset.f]: cb.checked }); toast('Users', `${u}: saved`); }
+  catch (err) { toast('Users', err.message, 'SHORT'); openUsers(); }
+});
+$('#usersBody').addEventListener('click', async (e) => {
+  const b = e.target.closest('button[data-a]'); if (!b) return;
+  const u = b.closest('tr').dataset.u;
+  try {
+    if (b.dataset.a === 'pw') {
+      const pw = prompt(`New password for ${u} (at least 8 characters)`); if (!pw) return;
+      await post('/api/users/' + encodeURIComponent(u), { password: pw }); toast('Users', `${u}: password changed`);
+    } else if (b.dataset.a === 'del') {
+      if (!confirm(`Remove ${u}? They can't log in any more. Their trades stay in the database.`)) return;
+      await api('/api/users/' + encodeURIComponent(u), { method: 'DELETE' }); toast('Users', `${u} removed`);
+    }
+  } catch (err) { toast('Users', err.message, 'SHORT'); }
+  openUsers();
+});
+$('#uAdd').onsubmit = async (e) => {
+  e.preventDefault();
+  try {
+    await post('/api/users', { user: $('#uName').value.trim(), password: $('#uPw').value, team_edit: $('#uTeam').checked });
+    toast('Users', `${$('#uName').value.trim()} added. Send them the link, username and password.`);
+    $('#uName').value = ''; $('#uPw').value = '';
+  } catch (err) { toast('Users', err.message, 'SHORT'); }
+  openUsers();
+};
+$('#uLimitSave').onclick = async () => {
+  try { const r = await post('/api/user_limit', { limit: +$('#uLimit').value }); toast('Users', `User limit: ${r.limit}`); }
+  catch (err) { toast('Users', err.message, 'SHORT'); }
+  openUsers();
+};
+
 setInterval(() => { $('#clock').textContent = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false }).format(new Date()) + ' ET'; }, 1000);
 buildChart();
+DR = window.EdgeDraw ? EdgeDraw({ chart, candle, wrap: $('#chartWrap'), bars: () => S.bars, tf, xOf, sym: () => S.sel || '', cfg: () => S.cfg,
+  user: () => (S.me && S.me.user) || '', busy: chartBusy }) : null;
 const THEMES = $$('#themeSel option').map(o => o.value);
 const savedTheme = localStorage.getItem('edge.theme2');
 setTheme(THEMES.includes(savedTheme) ? savedTheme : 'light');

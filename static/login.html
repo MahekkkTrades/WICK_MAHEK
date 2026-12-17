@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>EDGE · Log in</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; font-family: Inter, Segoe UI, system-ui, sans-serif;
+    background: radial-gradient(1200px 600px at 20% 10%, #1b2a55 0%, #0b1020 55%, #070b14 100%); color: #e6ebf5; }
+  .card { width: min(380px, 92vw); padding: 30px 28px; border-radius: 16px; background: rgba(16, 24, 42, .88);
+    border: 1px solid rgba(99, 132, 255, .2); box-shadow: 0 20px 60px rgba(0,0,0,.45); }
+  .logo { font-size: 26px; font-weight: 800; letter-spacing: .5px; } .logo span { color: #5b8cff; }
+  .sub { color: #8391ad; font-size: 13px; margin: 4px 0 22px; }
+  label { display: block; font-size: 12px; color: #8391ad; margin: 14px 0 6px; font-weight: 600; }
+  input { width: 100%; padding: 11px 12px; border-radius: 9px; border: 1px solid #2b3858; background: #0c1322; color: #e6ebf5; font-size: 14px; }
+  input:focus { outline: none; border-color: #5b8cff; }
+  button { width: 100%; margin-top: 22px; padding: 12px; border: 0; border-radius: 9px; background: #2962ff; color: #fff; font-weight: 700; font-size: 14px; cursor: pointer; }
+  button:disabled { opacity: .6; cursor: wait; }
+  .err { margin-top: 14px; min-height: 18px; color: #ff6b7a; font-size: 13px; }
+  .note { margin-top: 16px; font-size: 12px; color: #8391ad; line-height: 1.5; }
+</style>
+</head>
+<body>
+<form class="card" id="f" autocomplete="on">
+  <div class="logo">◆ EDGE <span>Screener</span></div>
+  <div class="sub" id="sub">Log in to your team screener</div>
+  <label for="u">Username</label>
+  <input id="u" name="username" autocomplete="username" required autofocus />
+  <label for="p">Password</label>
+  <input id="p" name="password" type="password" autocomplete="current-password" required minlength="8" />
+  <div id="p2wrap" hidden><label for="p2">Password again</label><input id="p2" type="password" autocomplete="new-password" minlength="8" /></div>
+  <button id="go" type="submit">Log in</button>
+  <div class="err" id="err"></div>
+  <div class="note" id="note">No account? Ask the admin to add you.</div>
+</form>
+<script>
+(async () => {
+  const $ = (s) => document.querySelector(s);
+  let setup = false;
+  try {
+    const st = await (await fetch('/api/setup')).json();
+    if (st.needed) {
+      setup = true;
+      $('#sub').textContent = 'First start: make the admin account';
+      $('#go').textContent = 'Create admin account';
+      $('#p2wrap').hidden = false; $('#p').autocomplete = 'new-password';
+      $('#note').textContent = st.local ? 'You will be the admin: you add teammates and set the user limit. Username: 2-20 letters, digits or _. Password: at least 8 characters.'
+        : 'The admin account can only be made on the PC that runs the screener (open http://127.0.0.1 there).';
+      if (!st.local) $('#go').disabled = true;
+    }
+  } catch { }
+  $('#f').onsubmit = async (e) => {
+    e.preventDefault(); $('#err').textContent = '';
+    if (setup && $('#p').value !== $('#p2').value) { $('#err').textContent = 'The two passwords are different'; return; }
+    $('#go').disabled = true;
+    try {
+      const r = await fetch(setup ? '/api/setup' : '/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ user: $('#u').value.trim(), password: $('#p').value }) });
+      const d = await r.json();
+      if (d.ok) { location.href = '/'; return; }
+      $('#err').textContent = d.msg || 'Login failed';
+    } catch { $('#err').textContent = 'Cannot reach the screener'; }
+    $('#go').disabled = false;
+  };
+})();
+</script>
+</body>
+</html>

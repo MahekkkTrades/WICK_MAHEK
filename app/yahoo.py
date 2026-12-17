@@ -81,7 +81,7 @@ def run_day(cfg: dict, data: dict[str, list[list]], prev: str | None, day: str,
     return eng
 
 
-def backtest(cfg: dict, store, syms: list[str], start: str, end: str, progress) -> dict:
+def backtest(cfg: dict, store, syms: list[str], start: str, end: str, progress, mode: str = "backtest") -> dict:
     """Backtest over Yahoo 1m data (last ~7 days only); trades go to the 'backtest' book."""
     progress({"state": "running", "msg": f"Downloading Yahoo 1-minute data for {', '.join(syms)}..."})
     data = {s: fetch_1m(s) for s in syms}
@@ -91,7 +91,7 @@ def backtest(cfg: dict, store, syms: list[str], start: str, end: str, progress) 
         return {"ok": False, "msg": f"Yahoo only has 1-minute data for {days[0]} .. {days[-1]}"}
     i0 = days.index(sel[0])
     prev = days[i0 - 1] if i0 > 0 else None
-    eng = Engine(cfg, lambda *_: None, store=None, mode="backtest")
+    eng = Engine(cfg, lambda *_: None, store=None, mode=mode)
     keep = {d for d in days[max(0, i0 - 1):days.index(sel[-1]) + 1]}
     rows = sorted(((b[0], s, b) for s, v in data.items() for b in v
                    if datetime.fromtimestamp(b[0], NY).strftime("%Y-%m-%d") in keep), key=lambda r: (r[0], r[1]))
@@ -101,7 +101,7 @@ def backtest(cfg: dict, store, syms: list[str], start: str, end: str, progress) 
     for st in eng.symbols.values():
         if st.position:
             eng._exit(st, st.last_t, st.last, "EOD", True)
-    store.clear("backtest")
+    store.clear(mode)
     for st in eng.symbols.values():
         for t in st.trades:
             if t.trade_date >= sel[0]:

@@ -283,9 +283,7 @@ class YahooLiveFeed(BaseFeed):
                 self.engine.on_subbar(sym, ts, b[1], b[2], b[3], b[4], b[5], replay=True)
                 self.last_ts[sym] = ts
         self.engine.store = store
-        with self.engine.lock:     # drop paper trades from the previous session (context only)
-            for st in self.engine.symbols.values():
-                st.trades = [t for t in st.trades if t.trade_date >= today]
+        self.engine.keep_trades_from(today)     # drop paper trades from the previous session (context only)
         if self.last_ts:
             self.engine.on_clock(max(self.last_ts.values()) + 62, replay=True)
         self.replaying = False
@@ -436,10 +434,11 @@ class SimFeed(BaseFeed):
 
 # ----------------------------------------------------------------- backtest
 def run_backtest(cfg: dict, store, symbols: list[str], start: str, end: str,
-                 key: str | None, dataset: str, progress: Callable[[dict], None]) -> dict:
-    """Replay a historical range (ohlcv-1m) through a fresh engine; trades saved as mode='backtest'."""
-    store.clear("backtest")
-    eng = Engine(cfg, lambda *_: None, store=store, mode="backtest")
+                 key: str | None, dataset: str, progress: Callable[[dict], None], mode: str = "backtest") -> dict:
+    """Replay a historical range (ohlcv-1m) through a fresh engine; trades saved as mode='backtest'
+    (or the user's own backtest book)."""
+    store.clear(mode)
+    eng = Engine(cfg, lambda *_: None, store=store, mode=mode)
     if key:
         import databento as db
         progress({"state": "running", "msg": f"Downloading {start} -> {end} ohlcv-1m for {', '.join(symbols)}"})

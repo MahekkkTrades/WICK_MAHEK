@@ -1076,6 +1076,12 @@ class Engine:
                 "n_open": n_open, "n_closed": n, "wins": wins, "losses": losses,
                 "win_rate": round(wins / n * 100, 1) if n else None}
 
+    def keep_trades_from(self, day: str):
+        """Forget in-memory paper trades from before `day` (they were chart context only)."""
+        with self.lock:
+            for st in self.symbols.values():
+                st.trades = [t for t in st.trades if t.trade_date >= day]
+
     def manual_close(self, sym: str) -> bool:
         with self.lock:
             st = self.symbols.get(sym)

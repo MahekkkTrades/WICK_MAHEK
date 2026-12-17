@@ -22,6 +22,12 @@ def port_busy(host: str, port: int) -> bool:
 
 def is_screener(url: str) -> bool:
     try:
+        with urllib.request.urlopen(url + "/healthz", timeout=3) as r:
+            if json.loads(r.read().decode("utf-8")).get("app") == "edge-screener":
+                return True
+    except Exception:
+        pass
+    try:                                   # an older screener (no login yet)
         with urllib.request.urlopen(url + "/api/config", timeout=3) as r:
             return "universe" in json.loads(r.read().decode("utf-8"))
     except Exception:
