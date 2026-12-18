@@ -75,6 +75,7 @@ Yahoo data is unofficial and only 1-minute bars. A touch, stop or target inside 
 
 * On start the app **replays today's session from 04:00 ET** using Databento's intraday replay, then switches seamlessly to live. Restarting mid-day therefore rebuilds every box and trade (duplicates are ignored).
 * It pulls `HISTORY_DAYS` (default 2, minimum 1) earlier sessions from the Historical API. This gives chart context and **yesterday's high and low (PDH/PDL)** for the level filter. Pre-market high and low come from today's live replay starting at 04:00 ET.
+* **Premarket from OMNITRIX.** Databento's EQUS.MINI carries only some venues, so premarket is thin there. When OMNITRIX is installed and open on the same PC, today's premarket (04:00–09:29 ET) comes from OMNITRIX instead. OMNITRIX sees the whole tape through Takion. This covers the candles and PMH/PML for every symbol OMNITRIX has covered since 04:15 at the latest. Other symbols, and everything from 09:29, stay on Databento. If OMNITRIX closes, the screener switches back to Databento on its own. The status pill says how many symbols use it. Set `OMNITRIX_PREMARKET=0` to turn it off. On Render there is no OMNITRIX, so it stays on Databento.
 * Adding or removing a symbol re-subscribes automatically.
 * If the connection drops, it retries with backoff, and the status pill shows what is happening.
 
