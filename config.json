@@ -1,69 +1,57 @@
 {
   "universe": [
+    "AAOI",
     "ADSK",
     "AMZN",
-    "AON",
-    "APL",
-    "APP",
     "ARM",
     "AVGO",
     "BA",
     "BE",
+    "COIN",
     "CRCL",
     "CRM",
     "CRWD",
     "CRWV",
     "CSCO",
-    "CTAS",
     "CVNA",
     "CVS",
     "DELL",
-    "DLR",
     "DRAM",
-    "DUOL",
-    "ECL",
-    "FTNT",
-    "GLW",
     "HOOD",
     "INTC",
     "INTU",
     "KLAC",
-    "LEU",
-    "LRCX",
     "MRVL",
+    "MSTR",
     "MU",
-    "NDAQ",
     "NOW",
     "NVDA",
     "ORCL",
     "PLTR",
     "QCOM",
     "RDDT",
-    "ROOT",
+    "RKLB",
     "SBUX",
-    "SHOP",
+    "SKHY",
     "SMCI",
     "SNDK",
-    "SNPS",
+    "SOXL",
     "SPCX",
     "SPXL",
-    "STX",
+    "TQQQ",
     "TSM",
     "VRT",
-    "VRTX",
-    "VST",
-    "WDC",
     "XOM"
   ],
   "strategy": {
     "timeframe_min": 5,
     "swing_left": 3,
-    "swing_right": 2,
+    "swing_right": 1,
     "entry_mode": "market_next",
     "swing_reset_daily": false,
     "rr": 1.5,
-    "min_wick": 1,
-    "use_wick_filter": false,
+    "min_wick": 0,
+    "use_wick_filter": true,
     "require_level_touch": false,
     "level_tolerance": 0.0,
     "use_pdh": true,
@@ -73,41 +61,51 @@
     "wick_tiers": [
       {
         "min_price": 0,
-        "max_price": 500,
-        "max_wick": 2
+        "max_price": 100,
+        "max_wick": 1
       },
       {
-        "min_price": 500,
-        "max_price": 700,
-        "max_wick": 3
+        "min_price": 100,
+        "max_price": 200,
+        "max_wick": 1
+      },
+      {
+        "min_price": 200,
+        "max_price": 500,
+        "max_wick": 2
       }
     ],
     "sl_tiers": [
       {
-        "min_price": 0,
+        "min_price": 50,
         "max_price": 100,
-        "offset": 0.5
-      },
-      {
-        "min_price": 100,
-        "max_price": 500,
         "offset": 1
       },
       {
-        "min_price": 500,
-        "max_price": 700,
+        "min_price": 100,
+        "max_price": 200,
+        "offset": 1.5
+      },
+      {
+        "min_price": 200,
+        "max_price": 500,
         "offset": 2
+      },
+      {
+        "min_price": 10,
+        "max_price": 50,
+        "offset": 0.5
       }
     ],
     "rth_only": true,
     "premarket_start": "04:00",
     "session_start": "09:30",
     "session_end": "16:00",
-    "entry_cutoff": "12:30",
+    "entry_cutoff": "15:45",
     "flatten_time": "15:55",
     "one_trade_per_symbol": true,
     "sizing_mode": "buying_power",
-    "buying_power_usd": 10000,
+    "buying_power_usd": 25000,
     "risk_usd": 2,
     "fixed_qty": 10,
     "entry_window_bars": 1,
@@ -115,21 +113,41 @@
     "trade_premarket": false,
     "skip_intermediate_swings": true,
     "scale_out_enabled": true,
-    "scale_first_r": 1,
-    "scale_step_r": 0.5,
-    "scale_book_pcts": "50,50,100",
-    "daily_loss_enabled": true,
+    "daily_loss_enabled": false,
     "daily_loss_usd": 500,
-    "daily_profit_enabled": true,
-    "daily_profit_usd": 3000,
-    "profit_tier_enabled": true,
-    "profit_tier_usd": 2000,
+    "daily_profit_enabled": false,
+    "daily_profit_usd": 1500,
+    "profit_tier_enabled": false,
+    "profit_tier_usd": 800,
     "profit_tier_pct": 80,
     "half_size_enabled": true,
     "half_size_after": "12:30",
     "half_size_pct": 50,
-    "range_filter_enabled": true,
-    "min_swing_atr": 5
+    "range_filter_enabled": false,
+    "min_swing_atr": 3,
+    "scale_plan": [
+      {
+        "r": 1,
+        "pct": 50,
+        "sl": 0
+      },
+      {
+        "r": 1.5,
+        "pct": 25,
+        "sl": 1
+      },
+      {
+        "r": 2,
+        "pct": 15,
+        "sl": 0
+      }
+    ],
+    "scale_hold_rest": true,
+    "runner_trail_enabled": false,
+    "runner_trail_step_r": 0.5,
+    "candle_hold": false,
+    "candle_sl_buffer": 0.01,
+    "wick_rule_on": true
   },
   "ui": {
     "theme": "light",

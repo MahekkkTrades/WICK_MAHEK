@@ -552,7 +552,7 @@ async def pump():
 
 # ---- live updates: a page gets a full snapshot first, then only the fields that moved.
 # Hidden tabs get no price ticks (alerts still arrive).
-ON_RENDER = bool(os.getenv("RENDER"))
+ON_RENDER = bool(os.getenv("RENDER") or os.getenv("RAILWAY_ENVIRONMENT"))   # cloud: data use is billed
 
 
 def _secs(name: str, default: float) -> float:

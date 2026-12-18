@@ -76,7 +76,9 @@ def _pg_connect(url: str):
     u = urlparse(url)
     q = {k: v[-1] for k, v in parse_qs(u.query).items()}
     ctx = None
-    if q.get("sslmode", "require") != "disable":
+    # Railway's private network (*.railway.internal) has no SSL; everywhere else it is required
+    default = "disable" if (u.hostname or "").endswith(".railway.internal") else "require"
+    if q.get("sslmode", default) != "disable":
         ctx = ssl.create_default_context()
         if q.get("sslmode") in ("allow", "prefer", "require") and q.get("sslrootcert") is None:
             # "require" = encrypted, like libpq (which does not verify the certificate either)

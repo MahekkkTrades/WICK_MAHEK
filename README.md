@@ -69,7 +69,7 @@ Yahoo data is unofficial and only 1-minute bars. A touch, stop or target inside 
 * **⏪ Replay** (next to Sound): click a candle, then press ▶ (or Shift+→ for one candle). The chart, the P&L tiles, the trade log and the trade list all show that moment. Change symbol during a replay and the new chart opens at the same moment. **✕ Exit replay** brings back the live screen exactly as it is now.
 * **Drawing tools** (bar at the top of the chart, drag it by ⠿): long / short position, horizontal line and ray, vertical line, trend line, ray, Fib retracement, arrows, rectangle and path. Then the **ruler** (or hold Shift and click twice), the **magnet** (snaps to the candle's open/high/low/close; hold Ctrl to flip it), *stay in drawing mode*, hide all, and delete all. Click a drawing to select it: drag it or its handles, pick a colour, or press Delete. Shortcuts: Alt+T trend, Alt+H horizontal line, Alt+V vertical, Alt+F Fib, Alt+R rectangle, Alt+J horizontal ray. Drawings are saved per user and per symbol.
 * **Click a trade** in Paper Trades or the Trade Log: its chart opens, zoomed to that trade. An earlier day's trade loads that day's candles. **↩ Back to live chart** returns.
-* **Team logins:** see [TEAM_SETUP.md](TEAM_SETUP.md). Each user has their own book with their own settings, and can also open the shared team book.
+* **Team logins (on Railway):** see [TEAM_SETUP.md](TEAM_SETUP.md). Each user has their own book with their own settings, and can also open the shared team book.
 
 ## How live data flows
 

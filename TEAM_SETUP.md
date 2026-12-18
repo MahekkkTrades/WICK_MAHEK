@@ -1,52 +1,45 @@
-# Running the screener for your team (from this Windows PC)
+# Running the screener for your team on Railway
 
-The screener runs on this PC. A free **Cloudflare Tunnel** gives it an `https://` link that your
-teammates open in their browser. Nothing has to be opened in your router or firewall.
+The screener runs on [Railway](https://railway.com) straight from this GitHub repo. Every push to
+`main` redeploys it, and your team opens one fixed `https://….up.railway.app` link.
+Nothing has to run on your PC.
 
-## 1. Install the tunnel program (once)
+## 1. Create the project (once)
 
-Open PowerShell and run:
+1. Railway → **New Project → Deploy from GitHub repo** → pick **WICK_MAHEK**.
+   Railway reads `railway.json` (start command, health check) and `.python-version` (Python 3.12).
+2. In the same project: **+ Create → Database → PostgreSQL**. This keeps trades, settings, users
+   and logins when the app restarts or redeploys.
+3. Open the screener service → **Variables** and add:
 
-```powershell
-winget install --id Cloudflare.cloudflared
-```
+| Variable | Value |
+|---|---|
+| `DATABASE_URL` | `${{Postgres.DATABASE_URL}}` (pick it from the list) |
+| `DATABENTO_API_KEY` | your Databento key |
+| `DATABENTO_DATASET` | `EQUS.MINI` |
+| `DATABENTO_SCHEMA` | `ohlcv-1s` |
+| `ADMIN_USER` | your admin username (letters, digits, `_`) |
+| `ADMIN_PASSWORD` | your admin password (8+ characters) |
 
-## 2. Start everything
+4. Service → **Settings → Networking → Generate Domain**. That `https://….up.railway.app` address
+   is the team link. It never changes.
 
-Double-click **`start_team_server.bat`**. It opens two more windows, **EDGE screener** and
-**EDGE tunnel - keep open**. Keep both open.
+## 2. Important: one live connection
 
-After about 20 seconds, the first window shows the **team link** in yellow, for example
-`https://some-words.trycloudflare.com`. It is already copied, so just paste it to your teammates.
-It is also saved in **`TEAM_LINK.txt`** in this folder.
+Databento allows a limited number of live connections per key. **Close the screener on your PC**
+while the Railway one runs, or the two will fight over the connection.
 
-The PC must stay on, and both windows must stay open, while the team uses it. Turn off sleep in
-Windows Settings → System → Power.
+## 3. Add your teammates
 
-## 3. First time only: make your admin account
+Open the team link and log in with `ADMIN_USER` / `ADMIN_PASSWORD`. Then click
+**👤 your name → 🛡 Users & user limit**:
 
-On **this PC**, open <http://127.0.0.1:8020>. The first page asks you to make the **admin**
-account. For safety it only works on this PC, never through the link.
-
-Then click **👤 your name → 🛡 Users & user limit**:
-
-* **User limit**: how many teammate accounts can exist (you, the admin, don't count).
+* **User limit**: how many teammate accounts can exist (the admin doesn't count).
 * **Add user**: a username and a starting password. Send them the link, the username and the password.
   They can change the password themselves (👤 → Change password).
 * **Can log in**: untick it to lock someone out at once.
 * **Can edit team book**: untick it and they can only *look at* the team book.
 * **Reset password** / **Remove**: a removed user's trades stay in the database.
-
-## 4. A link that never changes (optional, free)
-
-The quick link changes every time the tunnel window restarts. For a fixed link
-(for example `screener.yourdomain.com`) you need a free Cloudflare account and a domain on it:
-
-1. Cloudflare dashboard → **Zero Trust → Networks → Tunnels → Create a tunnel** (type *Cloudflared*).
-2. Copy the **token** it shows, and add this line to `.env`: `TUNNEL_TOKEN=eyJ...`
-3. In the tunnel's **Public hostname** tab, add your hostname with service `http://127.0.0.1:8020`.
-
-From then on, `start_team_server.bat` uses that tunnel and the link stays the same.
 
 ## How the books work
 
@@ -56,18 +49,23 @@ From then on, `start_team_server.bat` uses that tunnel and the link stays the sa
 | Paper trades, P&L, reports, backtests | your own | shared |
 | Drawings on the chart | your own | your own |
 
-Switch between them with **👤 → My book / Team book**. All books run on one Databento live
-connection, so more users cost nothing extra.
+Switch between them with **👤 → My book / Team book**. All books share one Databento live
+connection, so more users cost nothing extra in data.
 
 * **Changing your settings with "restart", or your symbols,** rebuilds only *your* book from today's data
-  (about 20–60 seconds). Nobody else is affected.
+  (about 20–60 seconds).
 * **Adding a symbol that no one has yet** makes the shared feed resubscribe, and every book replays
-  today (about a minute). Symbols already in someone's list are added instantly.
-* Switching the data feed (live / simulator) is admin-only, because it changes the feed for everyone.
+  today (about a minute).
+* Switching the data feed (live / simulator) is admin-only.
+
+## Cost
+
+Railway is paid by use: the Hobby plan is $5 a month and includes $5 of usage, which a screener
+like this normally fits into. New accounts get a free trial credit.
 
 ## Safety notes
 
 * Every page and the live data need a login. Passwords are stored hashed. After 8 wrong passwords,
   that address must wait 10 minutes.
 * Logins last 30 days per browser. Use 👤 → Log out on shared computers.
-* Keep `.env` (your Databento key) private. It never leaves this PC.
+* Keep the Databento key only in Railway's Variables, never in the code.
