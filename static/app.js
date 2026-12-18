@@ -1353,6 +1353,7 @@ async function init(soft) {
 /* ------------------------------------------------------------ team: who am I, which book, users (admin) */
 function renderMe() {
   const m = S.me; if (!m) return;
+  $('#meBtn').classList.toggle('hidden', !!m.open);     // no logins: nothing to show
   $('#meName').textContent = m.user;
   $('#meBook').textContent = m.workspace === 'me' ? 'My book' : 'Team book';
   $('#meBook').className = 'me-book ' + (m.workspace === 'me' ? 'mine' : 'team');

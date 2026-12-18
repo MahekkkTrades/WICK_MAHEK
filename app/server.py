@@ -692,6 +692,14 @@ app.add_middleware(GZipMiddleware, minimum_size=1000, compresslevel=5)
 # ------------------------------------------------------------------ logins
 COOKIE, WS_COOKIE = "edge_sess", "edge_ws"
 OPEN_PATHS = {"/login", "/api/login", "/api/setup", "/healthz", "/favicon.ico"}
+# No login by default: whoever has the link uses the screener (one shared team book).
+# Set REQUIRE_LOGIN=1 to bring the logins back.
+OPEN_ACCESS = os.getenv("REQUIRE_LOGIN", "0").strip().lower() not in ("1", "true", "yes", "on")
+OPEN_USER = {"user": "team", "role": "admin", "active": True, "team_edit": True}
+
+
+def current_user(token: str | None) -> dict | None:
+    return dict(OPEN_USER) if OPEN_ACCESS else hub.auth.user_for(token)
 
 
 def _proxied(request) -> bool:
@@ -736,7 +744,7 @@ def ws_id_for(user: dict, request_cookies) -> str:
 async def guard(request: Request, call_next):
     p = request.url.path
     if p not in OPEN_PATHS:
-        user = hub.auth.user_for(request.cookies.get(COOKIE))
+        user = current_user(request.cookies.get(COOKIE))
         if user is None:
             if p.startswith("/api/") or p.startswith("/static/"):
                 return JSONResponse({"error": "login needed"}, status_code=401)
@@ -781,6 +789,8 @@ def admin_only(request: Request):
 
 @app.get("/login")
 def login_page():
+    if OPEN_ACCESS:
+        return RedirectResponse("/")
     return FileResponse(ROOT / "static" / "login.html")
 
 
@@ -828,7 +838,8 @@ def logout(request: Request):
 @app.get("/api/me")
 def me(request: Request):
     ws = W(request)
-    return {**request.state.user, "workspace": TEAM if ws.owner is None else "me", "can_edit": can_edit(request)}
+    return {**request.state.user, "workspace": TEAM if ws.owner is None else "me", "can_edit": can_edit(request),
+            "open": OPEN_ACCESS}
 
 
 @app.post("/api/workspace")
@@ -939,7 +950,7 @@ def put_ui(request: Request, payload: dict = Body(...)):
 
 @app.websocket("/ws")
 async def ws_endpoint(ws: WebSocket):
-    user = hub.auth.user_for(ws.cookies.get(COOKIE))
+    user = current_user(ws.cookies.get(COOKIE))
     if user is None or not _same_site(ws.headers):
         await ws.close(code=4401)
         return
@@ -985,7 +996,8 @@ def state(request: Request):
         "watch": eng.snapshot() if eng else [],
         "day": eng.day_status() if eng else None,
         "backtest": ws.backtest_status,
-        "me": {**request.state.user, "workspace": TEAM if ws.owner is None else "me", "can_edit": can_edit(request)},
+        "me": {**request.state.user, "workspace": TEAM if ws.owner is None else "me", "can_edit": can_edit(request),
+               "open": OPEN_ACCESS},
     }
 
 
