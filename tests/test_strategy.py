@@ -280,6 +280,38 @@ def test_wick_limit_under_200_and_no_tier():
     assert _high_swing(650.0, 4.0)[1]             # no row for this price: no limit
 
 
+def _second_high(price, **st):
+    """An earlier swing high at 202.5, then a swing high at `price`; returns that swing."""
+    e, ev = mk()
+    e.cfg["strategy"].update(skip_intermediate_swings=False, range_filter_enabled=False, **st)
+    base_high(e)
+    for i, p in enumerate((200.0, 199.8, 199.9)):
+        bar(e, "X", 3 + i, p, p + 0.3, p - 0.3 - i * 0.01, p + 0.1)
+    bar(e, "X", 6, 200.0, price, 199.9, price - 0.4)
+    bar(e, "X", 7, price - 0.5, price - 0.4, 199.8, 199.9)
+    return [p for p in kinds(ev, "swing") if p["kind"] == "high" and p["price"] == price][-1]
+
+
+def test_no_short_on_higher_high():
+    sw = _second_high(203.5)                      # 203.5 > 202.5: uptrend
+    assert sw["reason"] == "trend" and not sw["boxed"]
+    assert _second_high(203.5, trend_filter_enabled=False)["boxed"]
+    assert _second_high(201.5)["boxed"]           # lower high: short allowed
+
+
+def test_no_long_on_lower_low_and_trend_turns():
+    e, _ = mk()
+    st = e.state("X")
+    e.seed_trend("X", 105.0, 100.0, "down")
+    assert "lower low" in e._trend_block(st, "low", 99.0)
+    assert "downtrend" in e._trend_block(st, "low", 99.5)    # higher low, but nothing broke yet
+    assert e._trend_block(st, "high", 104.0) == ""           # lower high in a downtrend: short ok
+    bar(e, "X", 0, 103.0, 104.6, 102.9, 104.5)
+    bar(e, "X", 1, 104.5, 104.6, 104.4, 104.5)               # closes bar 0 above the swing high 104
+    assert st.trend == "up" and e._trend_block(st, "low", 100.0) == ""
+    assert "uptrend" in e._trend_block(st, "high", 103.5)
+
+
 if __name__ == "__main__":
     for n, f in list(globals().items()):
         if n.startswith("test_"):

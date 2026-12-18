@@ -92,6 +92,8 @@ def _defaults(cfg: dict) -> dict:
     # range-bound swings: a swing must move at least k x the session's average 5m range from the previous one
     s.setdefault("range_filter_enabled", True)
     s.setdefault("min_swing_atr", 1.5)
+    # trade with the trend: no shorts while the stock makes higher highs, no longs on lower lows
+    s.setdefault("trend_filter_enabled", True)
     cfg["universe"] = sorted(dict.fromkeys(x.strip().upper() for x in cfg.get("universe", []) if x.strip()))
     return cfg
 
@@ -157,6 +159,7 @@ class Fanout:
         self.hub = hub
         self.lock = threading.RLock()
         self.seeds: dict[str, tuple[float, float]] = {}
+        self.trends: dict[str, tuple] = {}      # last swing high, low and trend of the earlier days
         self.clear_buffer()
         self.last_clock = 0
 
@@ -217,11 +220,23 @@ class Fanout:
             self.clear_buffer()
             for _, eng in self._engines():
                 eng.reset_stream_state()
+                self._seed(eng)
 
     def seed_prev_day(self, sym, high, low):
         self.seeds[sym] = (high, low)
         for _, eng in self._engines():
             eng.seed_prev_day(sym, high, low)
+
+    def seed_trend(self, sym, swing_hi, swing_lo, trend):
+        self.trends[sym] = (swing_hi, swing_lo, trend)
+        for _, eng in self._engines():
+            eng.seed_trend(sym, swing_hi, swing_lo, trend)
+
+    def _seed(self, eng: Engine):
+        for sym, (hi, lo) in self.seeds.items():
+            eng.seed_prev_day(sym, hi, lo)
+        for sym, tr in self.trends.items():
+            eng.seed_trend(sym, *tr)
 
     def keep_trades_from(self, day):
         for _, eng in self._engines():
@@ -238,8 +253,7 @@ class Fanout:
     def rebuild(self, ws: Workspace, eng: Engine):
         """Run today's records through a new engine, then swap it in. Most of the replay runs
         without the lock (the buffer only grows); the last few records and the swap run with it."""
-        for sym, (hi, lo) in self.seeds.items():
-            eng.seed_prev_day(sym, hi, lo)
+        self._seed(eng)
         uni, i = ws.uni, 0
         while True:
             n = len(self.b_ts)

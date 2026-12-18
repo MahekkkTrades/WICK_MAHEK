@@ -347,6 +347,7 @@ class DatabentoFeed(BaseFeed):
             hs = h_engine.symbols.get(sym)
             if hs is not None and hs.rth_hi is not None:   # last completed session = yesterday
                 self.engine.seed_prev_day(sym, hs.rth_hi, hs.rth_lo)
+                self.engine.seed_trend(sym, hs.swing_hi, hs.swing_lo, hs.trend)
 
     def run(self):
         import databento as db

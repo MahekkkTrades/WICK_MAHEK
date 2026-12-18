@@ -1031,7 +1031,7 @@ const FIELDS = ['timeframe_min', 'swing_left', 'swing_right', 'entry_mode', 'can
   'require_level_touch', 'premarket_start', 'scale_out_enabled', 'scale_hold_rest', 'runner_trail_enabled', 'runner_trail_step_r',
   'daily_loss_enabled', 'daily_loss_usd', 'daily_profit_enabled', 'daily_profit_usd',
   'profit_tier_enabled', 'profit_tier_usd', 'profit_tier_pct', 'half_size_enabled', 'half_size_after', 'half_size_pct',
-  'range_filter_enabled', 'min_swing_atr'];
+  'range_filter_enabled', 'min_swing_atr', 'trend_filter_enabled'];
 function tierTable(id, key, valKey, label) {
   const tiers = S.cfg.strategy[key];
   $(id).innerHTML = `<tr><th>From $</th><th>To $</th><th>${label}</th><th></th></tr>` + tiers.map((t, i) =>

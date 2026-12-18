@@ -219,6 +219,11 @@ class SymbolState:
         self.last_exit_t: int = 0
         self.last_swing_kind: Optional[str] = None  # "high" | "low" of the last structural swing
         self.last_swing_price: Optional[float] = None  # price of that swing (extreme of the current leg)
+        # trend (see Engine._trend_block): last swing high / low of any size, and the side of the
+        # last one a candle CLOSED beyond: "up" | "down" | None (not known yet)
+        self.swing_hi: Optional[float] = None
+        self.swing_lo: Optional[float] = None
+        self.trend: Optional[str] = None
         # key levels
         self.pdh: Optional[float] = None    # previous session (RTH) high
         self.pdl: Optional[float] = None
@@ -376,6 +381,7 @@ class Engine:
             st.swing_bars = []
             st.last_swing_kind = None
             st.last_swing_price = None
+            st.swing_hi = st.swing_lo = st.trend = None
         self._ev("levels", {"symbol": st.symbol, "levels": self.levels(st)}, replay)
 
     # ------------------------------------------------------------- levels
@@ -384,6 +390,14 @@ class Engine:
         with self.lock:
             st = self.state(sym)
             st.pdh, st.pdl = high, low
+
+    def seed_trend(self, sym: str, swing_hi, swing_lo, trend):
+        """Start today with the trend and last swings of the earlier days."""
+        if self.s.get("swing_reset_daily", False):
+            return
+        with self.lock:
+            st = self.state(sym)
+            st.swing_hi, st.swing_lo, st.trend = swing_hi, swing_lo, trend
 
     def levels(self, st: SymbolState) -> dict:
         return {"PDH": st.pdh, "PDL": st.pdl, "PMH": st.pm_hi, "PML": st.pm_lo}
@@ -414,6 +428,10 @@ class Engine:
         st.swing_bars.append(bar)
         if len(st.swing_bars) > 200:
             st.swing_bars = st.swing_bars[-200:]
+        if st.swing_hi is not None and bar.c > st.swing_hi:      # closed above the last swing high
+            st.trend = "up"
+        elif st.swing_lo is not None and bar.c < st.swing_lo:    # closed below the last swing low
+            st.trend = "down"
         self._detect_swings(st, bar, replay)
         if self.s.get("entry_mode") == "candle_next":
             self._candle_signal(st, bar, replay)
@@ -483,6 +501,26 @@ class Engine:
         trs = [max(x.h, y.c) - min(x.l, y.c) for y, x in zip(b, b[1:])]
         return sum(trs) / len(trs)
 
+    def _trend_block(self, st: SymbolState, kind: str, price: float) -> str:
+        """Trade with the trend only. Uptrend = higher highs: the last swing break was a close above
+        a swing high, or this swing high is above the previous one -> no short. Downtrend = lower
+        lows, the mirror image -> no long. Every pivot counts here, also the ones other filters skip.
+        Returns why the swing can't be traded ("" = fine) and remembers it as the last swing."""
+        why = ""
+        if kind == "high":
+            if st.swing_hi is not None and price > st.swing_hi:
+                why = f"higher high ({price:.2f} > {st.swing_hi:.2f}) = uptrend, no short"
+            elif st.trend == "up":
+                why = "uptrend (no close below a swing low yet), no short"
+            st.swing_hi = price
+        else:
+            if st.swing_lo is not None and price < st.swing_lo:
+                why = f"lower low ({price:.2f} < {st.swing_lo:.2f}) = downtrend, no long"
+            elif st.trend == "down":
+                why = "downtrend (no close above a swing high yet), no long"
+            st.swing_lo = price
+        return why if self.s.get("trend_filter_enabled", True) else ""
+
     def _on_swing(self, st: SymbolState, c: Bar, kind: str, created_t: int, replay: bool):
         # Strict alternation: swing high -> swing low -> swing high ... A second swing high
         # before any swing low (or a second low before any high) is "intermediate": it gets
@@ -492,6 +530,7 @@ class Engine:
         # from the previous swing (the other side). Smaller swings are the noise of a
         # consolidation: no box, no trade, and the leg keeps its old extreme.
         price = c.h if kind == "high" else c.l
+        trend_why = self._trend_block(st, kind, price)
         same = st.last_swing_kind == kind
         intermediate = self.s.get("skip_intermediate_swings", True) and same
         small, need = False, 0.0
@@ -530,6 +569,10 @@ class Engine:
                       f"Swing {kind.upper()} {price:.2f}: {wick_why} - no box, no trade", replay)
         elif self.s.get("require_level_touch", True) and not hits:
             ok, reason = False, "no key level"
+        elif trend_why:
+            ok, reason = False, "trend"
+            self._log(st.symbol, created_t, "SKIP",
+                      f"Swing {kind.upper()} {price:.2f}: {trend_why}", replay)
         sw = Swing(st.symbol, kind, c.t, price, created_t, wick, ok,
                    ", ".join(hits) or None, reason, True)
         st.swings.append(sw)
