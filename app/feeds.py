@@ -19,7 +19,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Callable
 
-from .omnitrix import OmnitrixClient, relay_path
+from .omnitrix import NoData, OmnitrixClient, relay_path
 from .strategy import NY, Engine
 
 log = logging.getLogger("feeds")
@@ -114,6 +114,8 @@ class DatabentoFeed(BaseFeed):
                 return
             try:
                 bars = [b for b in self.omx.premarket_bars(sym, count=1000) if b[0] < self.omx_handoff]
+            except NoData:
+                continue                      # OMNITRIX has nothing for this one: Databento
             except Exception as e:
                 log.info("OMNITRIX premarket not used: %s", e)
                 self.set_status("loading", "OMNITRIX not reachable - premarket from Databento")
@@ -122,6 +124,9 @@ class DatabentoFeed(BaseFeed):
                 return
             if not bars or bars[0][0] > early:
                 continue                      # OMNITRIX was not covering this one from the open
+            ends = [b[0] for b in bars] + [min(int(time.time()) - 60, self.omx_handoff)]
+            if max(b - a for a, b in zip(ends, ends[1:])) > 90 * 60:
+                continue                      # a long hole: OMNITRIX was closed for part of it
             for b in bars:
                 self.engine.on_subbar(sym, *b, replay=True)
             self.omx_syms[sym] = bars[-1][0]
@@ -140,7 +145,11 @@ class DatabentoFeed(BaseFeed):
         while not self.stop_evt.is_set() and not self.omx_done:
             try:
                 for sym, last in list(self.omx_syms.items()):
-                    for b in self.omx.premarket_bars(sym, count=8):
+                    try:
+                        bars = self.omx.premarket_bars(sym, count=8)
+                    except NoData:
+                        continue
+                    for b in bars:
                         if last < b[0] < self.omx_handoff:
                             self.engine.on_subbar(sym, *b, replay=False)
                             self.omx_syms[sym] = last = b[0]

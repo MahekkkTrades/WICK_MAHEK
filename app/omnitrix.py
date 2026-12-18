@@ -27,6 +27,10 @@ def relay_path() -> Path | None:
     return Path(p) if p and Path(p).is_file() else None
 
 
+class NoData(RuntimeError):
+    """OMNITRIX answered, but has nothing for this symbol (e.g. it is on no chart)."""
+
+
 class OmnitrixClient:
     """A tiny MCP client over the relay's stdin/stdout. Thread-safe; restarts the relay if it dies."""
 
@@ -56,9 +60,13 @@ class OmnitrixClient:
     def _read(self) -> dict:
         out: dict = {}
 
+        proc = self.proc
+
         def reader():
-            line = self.proc.stdout.readline()
-            out["line"] = line
+            try:
+                out["line"] = proc.stdout.readline()
+            except (OSError, ValueError, AttributeError):
+                out["line"] = b""          # the relay was closed meanwhile
         t = threading.Thread(target=reader, daemon=True)
         t.start()
         t.join(self.timeout)
@@ -95,7 +103,7 @@ class OmnitrixClient:
                     res = self._rpc("tools/call", {"name": tool, "arguments": args})
                     text = "".join(c.get("text", "") for c in res.get("content", []) if c.get("type") == "text")
                     if res.get("isError"):
-                        raise RuntimeError(text or "OMNITRIX error")
+                        raise NoData(text or "OMNITRIX has no data")
                     return json.loads(text)
                 except (OSError, TimeoutError, ValueError) as e:
                     self.close()
