@@ -1235,7 +1235,7 @@ function setTheme(t) {
   document.documentElement.dataset.theme = t; $('#themeSel').value = t; localStorage.setItem('edge.theme2', t);
   restyleCharts(); setMarkers();
 }
-$('#themeSel').onchange = () => { setTheme($('#themeSel').value); post('/api/config', { ui: { theme: $('#themeSel').value } }); };
+$('#themeSel').onchange = () => setTheme($('#themeSel').value);   // saved per login by prefs.js
 ['#optEma', '#optVol'].forEach(id => $(id).onchange = () => { setEma(); setVolume(); });
 $('#optInvalid').onchange = () => { swCache.key = ''; setMarkers(); };
 ['optCurrent', 'optInvalid'].forEach(id => { const k = 'edge.' + id, v = localStorage.getItem(k);

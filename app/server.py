@@ -903,9 +903,38 @@ def user_limit(request: Request, payload: dict = Body(...)):
 
 
 # ------------------------------------------------------------------ pages + live socket
+def _ui_prefs(user: str) -> dict:
+    try:
+        raw = hub.store.get_kv(f"ui:{user}")
+        d = json.loads(raw) if raw else {}
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
 @app.get("/")
-def index():
-    return FileResponse(ROOT / "static" / "index.html")
+def index(request: Request):
+    # the user's own look-and-feel goes into the page, so it follows the login to any link or device
+    user = getattr(request.state, "user", None) or {}
+    prefs = _ui_prefs(user.get("user", "")) if user else {}
+    blob = json.dumps(prefs).replace("<", "\\u003c")
+    html = (ROOT / "static" / "index.html").read_text(encoding="utf-8")
+    html = html.replace("</head>", f"<script>window.__EDGE_UI={blob};</script>\n"
+                                   "<script src=\"/static/prefs.js\"></script>\n</head>", 1)
+    return HTMLResponse(html)
+
+
+@app.get("/api/ui")
+def get_ui(request: Request):
+    return _ui_prefs(request.state.user["user"])
+
+
+@app.put("/api/ui")
+def put_ui(request: Request, payload: dict = Body(...)):
+    clean = {str(k)[:60]: str(v)[:4000] for k, v in list(payload.items())[:60]
+             if str(k).startswith("edge.") and not str(k).startswith("edge.draw.")}
+    hub.store.set_kv(f"ui:{request.state.user['user']}", json.dumps(clean))
+    return {"ok": True}
 
 
 @app.websocket("/ws")
