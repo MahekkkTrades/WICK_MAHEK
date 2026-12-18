@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hmac
 import json
 import logging
 import os
@@ -30,6 +31,7 @@ from . import reports, sectors
 from .auth import Auth
 from .spx_iv import SpxIV
 from .feeds import DatabentoFeed, SimFeed, YahooLiveFeed, run_backtest
+from .omnitrix import PUSHED, push_sig
 from .store import Store
 from .strategy import DEFAULT_SCALE_PLAN, Engine, NY, settle_trade, _hm, ny_date
 
@@ -691,7 +693,7 @@ app.add_middleware(GZipMiddleware, minimum_size=1000, compresslevel=5)
 
 # ------------------------------------------------------------------ logins
 COOKIE, WS_COOKIE = "edge_sess", "edge_ws"
-OPEN_PATHS = {"/login", "/api/login", "/api/setup", "/healthz", "/favicon.ico"}
+OPEN_PATHS = {"/login", "/api/login", "/api/setup", "/healthz", "/favicon.ico", "/api/pm_push"}
 # No login by default: whoever has the link uses the screener (one shared team book).
 # Set REQUIRE_LOGIN=1 to bring the logins back.
 OPEN_ACCESS = os.getenv("REQUIRE_LOGIN", "0").strip().lower() not in ("1", "true", "yes", "on")
@@ -785,6 +787,32 @@ def refuse(msg="You can only view the team book. Ask the admin for edit rights, 
 
 def admin_only(request: Request):
     return request.state.user["role"] == "admin"
+
+
+@app.post("/api/pm_push")
+async def pm_push(request: Request):
+    """Premarket bars from the screener on the OMNITRIX PC (this server cannot reach OMNITRIX).
+    Only accepted when signed with this server's own Databento key."""
+    body = await request.body()
+    if not hub.key or not hmac.compare_digest(request.headers.get("x-push-sig", ""), push_sig(hub.key, body)):
+        return JSONResponse({"ok": False, "msg": "bad signature"}, status_code=403)
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        return JSONResponse({"ok": False, "msg": "bad json"}, status_code=400)
+    return {"ok": True, "bars": PUSHED.accept(payload)}
+
+
+def _restart_for_push():
+    """Pushed premarket arrived after the feed had started without it: rebuild today with it."""
+    f = hub.feed
+    if f is not None and getattr(f, "push_waiting", False):
+        log.info("premarket bars from the OMNITRIX PC arrived - rebuilding today with them")
+        f.push_waiting = False
+        hub.start_feed()
+
+
+PUSHED.on_first_data = _restart_for_push
 
 
 @app.get("/login")

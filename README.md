@@ -81,7 +81,7 @@ Yahoo data is unofficial and only 1-minute bars. A touch, stop or target inside 
   * If OMNITRIX closes, the screener switches back to Databento on its own.
   * The status pill says how many symbols use OMNITRIX.
   * Set `OMNITRIX_PREMARKET=0` to turn this off.
-  * On Render there is no OMNITRIX, so premarket stays on Databento there.
+  * On Render there is no OMNITRIX. With `PREMARKET_PUSH_URL=https://<your-app>.onrender.com` in the PC's `.env`, the PC screener sends its OMNITRIX premarket bars to Render. New minutes go every 5 seconds, everything every 2 minutes. Each push is signed with the Databento key both copies already have, and Render rejects anything else. Render then uses them exactly like the PC does. If Render started before any bars arrived, it rebuilds today once they come. Without the PC running, Render's premarket is Databento.
 * Adding or removing a symbol re-subscribes automatically.
 * If the connection drops, it retries with backoff, and the status pill shows what is happening.
 

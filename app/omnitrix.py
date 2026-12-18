@@ -193,3 +193,70 @@ class OmnitrixClient:
             except Exception as e:
                 log.warning("could not tidy the OMNITRIX tabs: %s", e)
         return need
+
+
+# --------------------------------------------------------------------- pushed from a PC
+def push_sig(key: str, body: bytes) -> str:
+    """Signature of a premarket push: HMAC with the Databento key both copies already have."""
+    import hashlib
+    import hmac
+    return hmac.new(("edge-pm|" + (key or "")).encode(), body, hashlib.sha256).hexdigest()
+
+
+class PushedOmx:
+    """Stands in for OMNITRIX on a server that cannot reach it (Render): serves the premarket
+    bars the screener on the OMNITRIX PC pushes up (POST /api/pm_push). Same interface as
+    OmnitrixClient, so the feed uses them exactly like local OMNITRIX bars."""
+
+    STALE = 120                                  # seconds without a push = the PC is gone
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.m1: dict[str, dict[int, tuple]] = {}
+        self.m5: dict[str, dict[int, tuple]] = {}
+        self.day = ""
+        self.last_push = 0.0
+        self.on_first_data = None                # callback(feed restart) when data first arrives
+
+    def accept(self, payload: dict) -> int:
+        day = str(payload.get("day", ""))
+        n = 0
+        with self.lock:
+            had = any(self.m1.values())
+            if day != self.day:
+                self.day, self.m1, self.m5 = day, {}, {}
+            for key, store in (("m1", self.m1), ("m5", self.m5)):
+                for sym, rows in (payload.get(key) or {}).items():
+                    d = store.setdefault(str(sym).upper(), {})
+                    for r in rows:
+                        if len(r) == 6:
+                            t = int(r[0])
+                            d[t] = (t, float(r[1]), float(r[2]), float(r[3]), float(r[4]), float(r[5]))
+                            n += 1
+            self.last_push = time.time()
+            first = not had and any(self.m1.values())
+        if first and self.on_first_data:
+            threading.Thread(target=self.on_first_data, daemon=True).start()
+        return n
+
+    def has_data(self) -> bool:
+        return any(self.m1.values()) and time.time() - self.last_push < self.STALE
+
+    # -- the OmnitrixClient interface the feed uses
+    def bars(self, sym: str, tf: str = "1m", count: int = 1000) -> list[tuple]:
+        if time.time() - self.last_push > self.STALE:
+            raise ConnectionError("the OMNITRIX PC stopped sending premarket bars")
+        with self.lock:
+            d = (self.m1 if tf == "1m" else self.m5).get(sym.upper())
+            if not d:
+                raise NoData(f"no pushed bars for {sym}")
+            return [d[t] for t in sorted(d)][-count:]
+
+    def load_history(self, symbols, progress=None) -> list[str]:
+        return []
+
+    def close(self):
+        pass
+
+
+PUSHED = PushedOmx()

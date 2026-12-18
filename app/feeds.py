@@ -19,7 +19,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Callable
 
-from .omnitrix import NoData, OmnitrixClient, relay_path
+from .omnitrix import PUSHED, NoData, OmnitrixClient, PushedOmx, push_sig, relay_path
 from .strategy import NY, Engine
 
 log = logging.getLogger("feeds")
@@ -85,7 +85,16 @@ class DatabentoFeed(BaseFeed):
         self.records = 0
         # premarket from OMNITRIX (fuller tape than EQUS.MINI) - only where OMNITRIX is installed
         on = os.getenv("OMNITRIX_PREMARKET", "1").strip().lower() not in ("0", "false", "no", "off")
-        self.omx = OmnitrixClient() if on and relay_path() is not None else None
+        if not on:
+            self.omx = None
+        elif relay_path() is not None:
+            self.omx = OmnitrixClient()          # this PC runs OMNITRIX: read it directly
+        else:
+            self.omx = PUSHED                    # a server (Render): bars pushed up by the OMNITRIX PC
+        self.push_waiting = False                # started before any pushed bars arrived
+        self.pm1: dict[str, dict[int, tuple]] = {}   # OMNITRIX premarket fed today (to push up)
+        self.pm5: dict[str, dict[int, tuple]] = {}   # OMNITRIX premarket of earlier days (5-min)
+        self.pusher: threading.Thread | None = None
         self._omx_reset()
 
     # ------------------------------------------------------------ OMNITRIX premarket
@@ -136,6 +145,7 @@ class DatabentoFeed(BaseFeed):
         """Feed today's premarket up to now: OMNITRIX minutes, Databento for the minutes it lacks.
         Returns where the live stream should start replaying, or None when there is nothing to do."""
         self._omx_reset()
+        self.pm1 = {}
         now = datetime.now(NY)
         if now.weekday() >= 5 or now.hour < 4:
             return None
@@ -173,6 +183,7 @@ class DatabentoFeed(BaseFeed):
             for bar in bars:
                 if day0.timestamp() <= bar[0] < t_end:
                     rows[sym][bar[0]] = bar            # OMNITRIX wins wherever it has the minute
+                    self.pm1.setdefault(sym, {})[bar[0]] = bar
                     got = True
             if got or bars:
                 self.omx_syms.add(sym)
@@ -202,6 +213,7 @@ class DatabentoFeed(BaseFeed):
                         if self.last_fed.get(sym, 0) < b[0] < self.pm_end:
                             self.engine.on_subbar(sym, *b, replay=False)
                             self.last_fed[sym] = b[0]
+                            self.pm1.setdefault(sym, {})[b[0]] = b
             except Exception as e:
                 log.warning("OMNITRIX stopped answering (%s) - premarket back to Databento", e)
                 self.set_status("live", "OMNITRIX stopped answering - premarket from Databento")
@@ -219,6 +231,44 @@ class DatabentoFeed(BaseFeed):
         if note and state in ("replay", "live") and "OMNITRIX" not in msg:
             msg = f"{msg} · {note}"
         super().set_status(state, msg, **kw)
+
+    def _push_loop(self):
+        """Send this PC's OMNITRIX premarket bars to the cloud copy (Render), which cannot reach
+        OMNITRIX: new minutes every 5 seconds, everything every 2 minutes (a restarted server
+        gets the whole day back). Signed with the Databento key both copies already have."""
+        import json as _json
+        import urllib.request
+        url = os.getenv("PREMARKET_PUSH_URL", "").rstrip("/") + "/api/pm_push"
+        sent: dict[str, int] = {}
+        last_full, warned = 0.0, False
+        while not self.stop_evt.wait(5):
+            full = time.time() - last_full >= 120
+            m1 = {}
+            for sym, d in list(self.pm1.items()):
+                rows = [list(d[t]) for t in sorted(d) if full or t > sent.get(sym, 0)]
+                if rows:
+                    m1[sym] = rows
+            if not m1 and not full:
+                continue
+            if not m1 and not self.pm5:
+                continue
+            payload = {"day": datetime.now(NY).strftime("%Y-%m-%d"), "m1": m1,
+                       "m5": {s: [list(b) for _, b in sorted(d.items())] for s, d in self.pm5.items()} if full else {}}
+            body = _json.dumps(payload, separators=(",", ":")).encode()
+            req = urllib.request.Request(url, data=body, method="POST", headers={
+                "Content-Type": "application/json", "X-Push-Sig": push_sig(self.key, body)})
+            try:
+                with urllib.request.urlopen(req, timeout=60) as r:
+                    r.read()
+                for sym, rows in m1.items():
+                    sent[sym] = max(sent.get(sym, 0), rows[-1][0])
+                if full:
+                    last_full = time.time()
+                warned = False
+            except Exception as e:
+                if not warned:
+                    log.warning("premarket push to %s failed: %s", url, e)
+                    warned = True
 
     def _omx_finish(self):
         """Hand the OMNITRIX symbols back to Databento: release the held records in order."""
@@ -275,9 +325,14 @@ class DatabentoFeed(BaseFeed):
             except Exception as e:
                 log.info("OMNITRIX history not used: %s", e)
                 omx5 = {}
+            self.pm5 = {}
             t_today = int(today.timestamp())
             pm = lambda t: 4 * 60 <= (lambda d: d.hour * 60 + d.minute)(datetime.fromtimestamp(t, NY)) < 9 * 60 + 30
             slots = {(sym, b[0]) for sym, bars in omx5.items() for b in bars if b[0] < t_today and pm(b[0])}
+            for sym, bars in omx5.items():
+                for b in bars:
+                    if (sym, b[0]) in slots:
+                        self.pm5.setdefault(sym, {})[b[0]] = b
             if slots:
                 events = [e for e in events if (e[1], e[0] - e[0] % 300) not in slots or not pm(e[0])]
                 events += [(b[0], sym, b[1:]) for sym, bars in omx5.items() for b in bars
@@ -305,9 +360,13 @@ class DatabentoFeed(BaseFeed):
         self._load_history(use_omx)
         if self.stop_evt.is_set():
             return
+        self.push_waiting = isinstance(self.omx, PushedOmx) and not self.omx.has_data()
         start = self._today_premarket(db.Historical(self.key)) if use_omx else None
         if self.stop_evt.is_set():
             return
+        if isinstance(self.omx, OmnitrixClient) and os.getenv("PREMARKET_PUSH_URL") and self.pusher is None:
+            self.pusher = threading.Thread(target=self._push_loop, daemon=True, name="premarket-push")
+            self.pusher.start()
         if start is None:
             self._omx_reset()
             now = datetime.now(timezone.utc)
