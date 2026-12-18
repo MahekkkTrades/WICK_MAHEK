@@ -89,85 +89,135 @@ class DatabentoFeed(BaseFeed):
         self._omx_reset()
 
     # ------------------------------------------------------------ OMNITRIX premarket
+    # Premarket (04:00-09:30 ET) comes from OMNITRIX, which sees the whole tape through Takion;
+    # EQUS.MINI only carries some venues and is thin there. Every premarket minute OMNITRIX does
+    # not have is filled from Databento, so no bar is missing whenever the screener starts.
+    # Regular hours stay on Databento.
     def _omx_reset(self):
-        self.omx_syms: dict[str, int] = {}     # symbol -> start of the last OMNITRIX minute fed
-        self.omx_live = False                  # OMNITRIX answering: Databento premarket is skipped
-        self.omx_handoff = 0                   # epoch of 09:29 ET today: Databento takes over here
-        self.omx_done = True                   # handoff finished: Databento passes through
-        self.omx_hold: list[tuple] = []        # Databento records held during the handoff
+        self.omx_syms: set[str] = set()        # symbols OMNITRIX answers for (live premarket owner)
+        self.last_fed: dict[str, int] = {}     # symbol -> start of the last premarket minute fed
+        self.omx_live = False                  # live premarket polling is running
+        self.pm_end = 0                        # 09:30 ET today (epoch)
+        self.omx_done = True                   # handoff to Databento finished
+        self.omx_hold: list[tuple] = []        # Databento records held at the 09:30 handoff
         self.omx_lock = threading.Lock()
 
-    def _omx_backfill(self):
-        """Before the live stream: feed today's premarket from OMNITRIX for every symbol it has
-        covered since the open (04:15 at the latest). Other symbols keep Databento."""
-        self._omx_reset()
+    def _omx_prepare(self):
+        """Have OMNITRIX fetch the full history of every symbol it does not hold yet."""
         if self.omx is None:
-            return
-        now = datetime.now(NY)
-        if now.weekday() >= 5 or now.hour < 4:
-            return
-        self.omx_handoff = int(now.replace(hour=9, minute=29, second=0, microsecond=0).timestamp())
-        early = int(now.replace(hour=4, minute=15, second=0, microsecond=0).timestamp())
-        got = []
+            return False
+        try:
+            self.set_status("loading", "Loading premarket history in OMNITRIX...")
+            opened = self.omx.load_history(
+                self.symbols, lambda i, n, s: self.set_status("loading", f"OMNITRIX: loading {s} ({i + 1}/{n})"))
+            if opened:
+                log.info("OMNITRIX loaded the history of %d symbols", len(opened))
+            return True
+        except NoData:
+            return True
+        except Exception as e:
+            log.info("OMNITRIX not used: %s", e)
+            self.set_status("loading", "OMNITRIX not reachable - premarket from Databento")
+            self.omx.close()
+            return False
+
+    def _omx_bars(self, tf: str, count: int) -> dict[str, list[tuple]]:
+        out = {}
         for sym in self.symbols:
             if self.stop_evt.is_set():
-                return
+                break
             try:
-                bars = [b for b in self.omx.premarket_bars(sym, count=1000) if b[0] < self.omx_handoff]
+                out[sym] = self.omx.bars(sym, tf, count)
             except NoData:
-                continue                      # OMNITRIX has nothing for this one: Databento
-            except Exception as e:
-                log.info("OMNITRIX premarket not used: %s", e)
-                self.set_status("loading", "OMNITRIX not reachable - premarket from Databento")
-                self.omx.close()
-                self._omx_reset()
-                return
-            if not bars or bars[0][0] > early:
-                continue                      # OMNITRIX was not covering this one from the open
-            ends = [b[0] for b in bars] + [min(int(time.time()) - 60, self.omx_handoff)]
-            if max(b - a for a, b in zip(ends, ends[1:])) > 90 * 60:
-                continue                      # a long hole: OMNITRIX was closed for part of it
-            for b in bars:
-                self.engine.on_subbar(sym, *b, replay=True)
-            self.omx_syms[sym] = bars[-1][0]
-            got.append(sym)
-        if got:
-            self.omx_live = True
-            self.omx_done = time.time() >= self.omx_handoff + 60
-            if not self.omx_done:
-                threading.Thread(target=self._omx_poll, daemon=True, name="omnitrix-premarket").start()
-            self.set_status("loading", f"Premarket from OMNITRIX for {len(got)} of {len(self.symbols)} symbols")
-        else:
-            self.omx.close()
+                continue
+        return out
+
+    def _today_premarket(self, hist) -> datetime | None:
+        """Feed today's premarket up to now: OMNITRIX minutes, Databento for the minutes it lacks.
+        Returns where the live stream should start replaying, or None when there is nothing to do."""
+        self._omx_reset()
+        now = datetime.now(NY)
+        if now.weekday() >= 5 or now.hour < 4:
+            return None
+        day0 = now.replace(hour=4, minute=0, second=0, microsecond=0)
+        self.pm_end = int(now.replace(hour=9, minute=30, second=0, microsecond=0).timestamp())
+        t_end = min(int(now.timestamp()) // 60 * 60, self.pm_end)
+        try:
+            omx = self._omx_bars("1m", 1000)
+        except Exception as e:
+            log.info("OMNITRIX stopped answering: %s", e)
+            return None
+        # Databento's historical 1-minute bars for the same window (free on this plan); its data
+        # arrives a few minutes late, the live replay covers the rest.
+        dbn_end = t_end
+        rows: dict[str, dict[int, tuple]] = {s: {} for s in self.symbols}
+        try:
+            rng = hist.metadata.get_dataset_range(dataset=self.dataset)
+            avail = rng.get("end") if isinstance(rng, dict) else None
+            if avail:
+                dbn_end = min(dbn_end, int(datetime.fromisoformat(str(avail).replace("Z", "+00:00")).timestamp()))
+            if dbn_end > day0.timestamp():
+                df = hist.timeseries.get_range(dataset=self.dataset, schema="ohlcv-1m", symbols=self.symbols,
+                                               start=day0.isoformat(),
+                                               end=datetime.fromtimestamp(dbn_end, timezone.utc).isoformat()).to_df()
+                for ts, r in zip(df.index, df.itertuples(index=False)):
+                    t = int(ts.timestamp())
+                    if t < self.pm_end and str(r.symbol) in rows:
+                        rows[str(r.symbol)][t] = (t, float(r.open), float(r.high), float(r.low), float(r.close), float(r.volume))
+        except Exception as e:
+            log.warning("Databento premarket backfill failed: %s", e)
+            dbn_end = int(day0.timestamp())
+        n_omx = 0
+        for sym, bars in omx.items():
+            got = False
+            for bar in bars:
+                if day0.timestamp() <= bar[0] < t_end:
+                    rows[sym][bar[0]] = bar            # OMNITRIX wins wherever it has the minute
+                    got = True
+            if got or bars:
+                self.omx_syms.add(sym)
+            n_omx += got
+        feed = sorted(((b[0], sym, b) for sym, m in rows.items() for b in m.values()), key=lambda x: (x[0], x[1]))
+        for _, sym, bar in feed:
+            self.engine.on_subbar(sym, *bar, replay=True)
+            self.last_fed[sym] = bar[0]
+        if self.omx_syms and time.time() < self.pm_end + 60:
+            self.omx_live, self.omx_done = True, False
+            threading.Thread(target=self._omx_poll, daemon=True, name="omnitrix-premarket").start()
+        self.omx_note = f"premarket from OMNITRIX for {n_omx} of {len(self.symbols)} symbols"
+        self.set_status("loading", self.omx_note[0].upper() + self.omx_note[1:])
+        return datetime.fromtimestamp(min(dbn_end, self.pm_end), timezone.utc)
 
     def _omx_poll(self):
-        """Live premarket: every few seconds feed each finished OMNITRIX minute; at 09:29 hand over."""
+        """Live premarket: every few seconds feed each finished OMNITRIX minute; at 09:30 hand over."""
         while not self.stop_evt.is_set() and not self.omx_done:
             try:
-                for sym, last in list(self.omx_syms.items()):
+                for sym in list(self.omx_syms):
                     try:
-                        bars = self.omx.premarket_bars(sym, count=8)
+                        bars = self.omx.bars(sym, "1m", 8)
                     except NoData:
+                        self.omx_syms.discard(sym)     # Databento takes this one over
                         continue
                     for b in bars:
-                        if last < b[0] < self.omx_handoff:
+                        if self.last_fed.get(sym, 0) < b[0] < self.pm_end:
                             self.engine.on_subbar(sym, *b, replay=False)
-                            self.omx_syms[sym] = last = b[0]
+                            self.last_fed[sym] = b[0]
             except Exception as e:
                 log.warning("OMNITRIX stopped answering (%s) - premarket back to Databento", e)
                 self.set_status("live", "OMNITRIX stopped answering - premarket from Databento")
                 self._omx_finish()
                 return
-            if time.time() >= self.omx_handoff + 40 or all(v >= self.omx_handoff - 60 for v in self.omx_syms.values()) \
-                    and time.time() >= self.omx_handoff + 5:
+            t = time.time()
+            if t >= self.pm_end + 40 or t >= self.pm_end + 5 and all(
+                    self.last_fed.get(s, 0) >= self.pm_end - 60 for s in self.omx_syms):
                 self._omx_finish()
                 return
             self.stop_evt.wait(5)
 
     def set_status(self, state: str, msg: str = "", **kw):
-        n = len(getattr(self, "omx_syms", {}) or {})
-        if n and state in ("replay", "live") and "OMNITRIX" not in msg:
-            msg = f"{msg} · premarket from OMNITRIX for {n} symbols"
+        note = getattr(self, "omx_note", "")
+        if note and state in ("replay", "live") and "OMNITRIX" not in msg:
+            msg = f"{msg} · {note}"
         super().set_status(state, msg, **kw)
 
     def _omx_finish(self):
@@ -176,30 +226,25 @@ class DatabentoFeed(BaseFeed):
             self.omx_live, self.omx_done = False, True
             held, self.omx_hold = self.omx_hold, []
         for sym, args, replay in held:
-            if args[0] >= self.omx_syms.get(sym, 0) + 60:
+            if args[0] >= self.last_fed.get(sym, 0) + 60:
                 self.engine.on_subbar(sym, *args, replay=replay)
-        if self.omx is not None:
-            self.omx.close()
 
     def _omx_filter(self, sym: str, ts: int, args: tuple, replay: bool) -> bool:
         """True = the Databento record is handled here (skipped or held), not fed now."""
-        last = self.omx_syms.get(sym)
-        if last is None:
-            return False
-        if ts < last + 60:
-            return True                        # OMNITRIX already gave this minute
-        if self.omx_done:
+        if ts < self.last_fed.get(sym, 0) + 60:
+            return True                        # this minute was already fed (OMNITRIX or backfill)
+        if self.omx_done or sym not in self.omx_syms:
             return False
         with self.omx_lock:
             if self.omx_done:
                 return False
-            if ts < self.omx_handoff:
-                return self.omx_live           # premarket: OMNITRIX owns it while it answers
-            self.omx_hold.append((sym, args, replay))   # 09:29+: wait for OMNITRIX's last minute
+            if ts < self.pm_end:
+                return self.omx_live           # live premarket: OMNITRIX owns it while it answers
+            self.omx_hold.append((sym, args, replay))   # 09:30+: wait for OMNITRIX's last minute
             return True
 
     # -- history (previous sessions) only for chart context + swing marks
-    def _load_history(self):
+    def _load_history(self, use_omx: bool = False):
         if self.history_days <= 0:
             return
         import databento as db
@@ -219,9 +264,27 @@ class DatabentoFeed(BaseFeed):
             return
         h_engine = Engine(self.engine.cfg, lambda *_: None, store=None, mode="history")
         df = df.sort_index()
-        for ts, row in zip(df.index, df.itertuples(index=False)):
-            h_engine.on_subbar(str(row.symbol), int(ts.timestamp()), float(row.open), float(row.high),
-                               float(row.low), float(row.close), float(row.volume), replay=True)
+        events = [(int(ts.timestamp()), str(r.symbol), (float(r.open), float(r.high), float(r.low),
+                                                         float(r.close), float(r.volume)))
+                  for ts, r in zip(df.index, df.itertuples(index=False))]
+        # earlier days' premarket from OMNITRIX too (its 5-minute bars reach back ~4 days):
+        # each OMNITRIX 5-minute bar replaces Databento's minutes of that slot
+        if use_omx and h_engine.tf_sec() % 300 == 0:
+            try:
+                omx5 = self._omx_bars("5m", 1000)
+            except Exception as e:
+                log.info("OMNITRIX history not used: %s", e)
+                omx5 = {}
+            t_today = int(today.timestamp())
+            pm = lambda t: 4 * 60 <= (lambda d: d.hour * 60 + d.minute)(datetime.fromtimestamp(t, NY)) < 9 * 60 + 30
+            slots = {(sym, b[0]) for sym, bars in omx5.items() for b in bars if b[0] < t_today and pm(b[0])}
+            if slots:
+                events = [e for e in events if (e[1], e[0] - e[0] % 300) not in slots or not pm(e[0])]
+                events += [(b[0], sym, b[1:]) for sym, bars in omx5.items() for b in bars
+                           if (sym, b[0]) in slots]
+                events.sort(key=lambda e: e[0])
+        for t, sym, (o, h, l, c, v) in events:
+            h_engine.on_subbar(sym, t, o, h, l, c, v, replay=True)
         h_engine.flush()
         for sym in self.symbols:
             c = h_engine.chart(sym)
@@ -235,17 +298,23 @@ class DatabentoFeed(BaseFeed):
         if not self.symbols:
             self.set_status("idle", "Universe is empty")
             return
-        self._load_history()
+        self.omx_note = ""
+        use_omx = self._omx_prepare()
         if self.stop_evt.is_set():
             return
-        self._omx_backfill()
+        self._load_history(use_omx)
         if self.stop_evt.is_set():
             return
-        now = datetime.now(timezone.utc)
-        session_open = datetime.now(NY).replace(hour=4, minute=0, second=0, microsecond=0)
-        start = session_open if session_open.astimezone(timezone.utc) < now else None
-        if start is not None and (now - start.astimezone(timezone.utc)) > timedelta(hours=23):
-            start = now - timedelta(hours=23)
+        start = self._today_premarket(db.Historical(self.key)) if use_omx else None
+        if self.stop_evt.is_set():
+            return
+        if start is None:
+            self._omx_reset()
+            now = datetime.now(timezone.utc)
+            session_open = datetime.now(NY).replace(hour=4, minute=0, second=0, microsecond=0)
+            start = session_open if session_open.astimezone(timezone.utc) < now else None
+            if start is not None and (now - start.astimezone(timezone.utc)) > timedelta(hours=23):
+                start = now - timedelta(hours=23)
 
         self.set_status("connecting", f"Connecting to Databento {self.dataset} / {self.schema}")
         # Exactly ONE live connection per screener. The client does not reconnect on its own
@@ -343,7 +412,7 @@ class DatabentoFeed(BaseFeed):
             replay = self.replaying and ts < self.connect_wall - 20
             sym, ts = str(sym), int(ts)
             args = (ts, _price(rec.open), _price(rec.high), _price(rec.low), _price(rec.close), float(rec.volume))
-            if self.omx_syms and self._omx_filter(sym, ts, args, replay):
+            if self.last_fed and self._omx_filter(sym, ts, args, replay):
                 return
             self.engine.on_subbar(sym, *args, replay=replay)
         elif isinstance(rec, db.ErrorMsg):

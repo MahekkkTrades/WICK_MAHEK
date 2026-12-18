@@ -14,6 +14,7 @@ import logging
 import os
 import subprocess
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -137,3 +138,58 @@ class OmnitrixClient:
                 bars.append((int(t.timestamp()), float(row[ix["open"]]), float(row[ix["high"]]),
                              float(row[ix["low"]]), float(row[ix["close"]]), float(row[ix["volume"]])))
         return bars
+
+    def bars(self, sym: str, tf: str = "1m", count: int = 1000) -> list[tuple]:
+        """All bars OMNITRIX has (extended hours), oldest first, as (ts, o, h, l, c, v).
+        The candle still forming is left out."""
+        r = self.call("get_bars", {"symbol": sym, "timeframe": tf, "count": count, "regular_hours_only": False})
+        cols = r.get("columns") or []
+        ix = {c: i for i, c in enumerate(cols)}
+        out = []
+        for row in (r.get("rows") or [])[:-1]:
+            t = datetime.strptime(row[ix["time_ny"]], "%Y-%m-%d %H:%M").replace(tzinfo=NY)
+            out.append((int(t.timestamp()), float(row[ix["open"]]), float(row[ix["high"]]),
+                        float(row[ix["low"]]), float(row[ix["close"]]), float(row[ix["volume"]])))
+        return out
+
+    def has_history(self, sym: str) -> bool:
+        """True when OMNITRIX holds this symbol's full history (it was opened on a chart);
+        otherwise it only has what streamed in since OMNITRIX started."""
+        try:
+            b = self.bars(sym, "5m", 300)      # ~25 hours: a loaded symbol reaches into yesterday
+        except NoData:
+            return False
+        start_today = datetime.now(NY).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        return bool(b) and b[0][0] < start_today
+
+    def load_history(self, symbols: list[str], progress=None) -> list[str]:
+        """Make OMNITRIX fetch the full history of these symbols from its server.
+        It does that for symbols shown on a chart, so they are opened one by one on a chart of a
+        temporary extra tab; the user's own tab is put back and the extra tab closed afterwards.
+        Returns the symbols that were opened."""
+        need = [s for s in symbols if not self.has_history(s)]
+        if not need:
+            return []
+        tabs = self.call("tabs", {"action": "list"}).get("tabs", [])
+        home = next((t["index"] for t in tabs if t.get("current")), 0)
+        added = None
+        try:
+            r = self.call("tabs", {"action": "add", "name": "EDGE loader"})
+            added = next((t["index"] for t in r.get("tabs", []) if t.get("current")), len(tabs))
+            for i, s in enumerate(need):
+                if progress:
+                    progress(i, len(need), s)
+                try:
+                    self.call("open_chart", {"symbol": s})
+                except NoData:
+                    continue
+                time.sleep(0.6)
+            time.sleep(4)                     # the last histories arrive a few seconds later
+        finally:
+            try:
+                self.call("tabs", {"action": "switch", "index": home})
+                if added is not None and added != home:
+                    self.call("tabs", {"action": "close", "index": added})
+            except Exception as e:
+                log.warning("could not tidy the OMNITRIX tabs: %s", e)
+        return need

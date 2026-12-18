@@ -1319,6 +1319,9 @@ function tellServer() {
   if (sock && sock.readyState === 1) sock.send(JSON.stringify({ v: 2, sel: S.sel || null, hidden: document.hidden }));
 }
 document.addEventListener('visibilitychange', tellServer);
+// Keep the server awake while this tab is open: free cloud plans (Render) put a server to sleep
+// after ~15 minutes without page requests, which also stops the live feed. Closing the tab stops it.
+setInterval(() => { fetch('/healthz', { cache: 'no-store' }).catch(() => {}); }, 4 * 60 * 1000);
 function connect() {
   const ws = sock = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
   ws.onmessage = (e) => handle(JSON.parse(e.data));
