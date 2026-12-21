@@ -284,6 +284,7 @@ class Hub:
         for u in self.auth.public():
             if u["active"]:
                 self.workspace(f"u:{u['name']}")
+        self.store.own = self.own_ids
         sectors.init_sectors(self.store)
         self.key = os.getenv("DATABENTO_API_KEY", "").strip()
         self.dataset = os.getenv("DATABENTO_DATASET", "XNAS.ITCH").strip()
@@ -379,6 +380,8 @@ class Hub:
             self.fallback_reason = "Databento live license missing - using Yahoo"
             log.warning("Databento: %s -> falling back to Yahoo 1-minute feed", st.get("msg"))
             threading.Thread(target=self.start_feed, daemon=True).start()
+        if st.get("state") not in ("live", "closed"):
+            self.save_runs()               # the feed stops: keep what this run traded so far
         self.feed_status = st
         if st.get("state") == "live" and st.get("resync") and self.trade_mode == "live":
             for ws in self.live_workspaces():
@@ -460,7 +463,7 @@ class Hub:
             if eng is not ws.engine:
                 return
             held = {s.position.id for s in eng.symbols.values() if s.position}
-            stale = [t for t in self.store.trades(mode=eng.mode) if t["status"] != "CLOSED" and t["id"] not in held]
+            stale = [t for t in self.store.trades(mode=eng.mode, raw=True) if t["status"] != "CLOSED" and t["id"] not in held]
         if not stale:
             return
         today = datetime.now(NY).strftime("%Y-%m-%d")
@@ -531,6 +534,47 @@ class Hub:
             evs = self.controls_today(eng.mode) + [ev]
             self.store.set_kv(self._ctl_key(eng.mode), json.dumps(evs))
         return {"ok": True, "event": ev, "day": eng.day_status()}
+
+    # ------------------------------------------------ one run per day
+    def own_ids(self, mode: str, day: str):
+        """(first record, trade ids) of the running engine for `day` once it is fully built, else None."""
+        if self.feed_status.get("state") not in ("live", "closed"):
+            return None
+        for ws in self.live_workspaces():
+            eng = ws.engine
+            if eng.mode == mode and eng.cur_day == day:
+                return eng.day_from, {t.id for st in list(eng.symbols.values()) for t in list(st.trades)
+                                      if t.trade_date == day}
+        return None
+
+    def save_runs(self):
+        if self.trade_mode != "live":
+            return
+        for ws in self.live_workspaces():
+            eng = ws.engine
+            run = self.own_ids(eng.mode, eng.cur_day) if eng.cur_day else None
+            if run is not None:
+                self.store.save_run(eng.mode, eng.cur_day, *run)
+
+    def day_closes(self, day: str, syms: list[str], tf: int, d0: datetime) -> dict:
+        """{symbol: [[candle start, close], ...]} of an earlier day from Databento 1-minute bars."""
+        have = self.day_cache.setdefault(("closes", day, tf), {})
+        need = [s for s in syms if s not in have]
+        if need and self.key:
+            try:
+                import databento as db
+                end = min(d0 + timedelta(days=1), datetime.now(NY) - timedelta(minutes=20))
+                df = db.Historical(self.key).timeseries.get_range(
+                    dataset=self.dataset, schema="ohlcv-1m", symbols=need,
+                    start=d0.isoformat(), end=end.isoformat()).to_df().sort_index()
+                got: dict = {s: {} for s in need}
+                for ts, sym, close in zip(df.index, df["symbol"], df["close"]):
+                    t = int(ts.timestamp())
+                    got[str(sym)][t - t % tf] = float(close)
+                have.update({s: [[t, c] for t, c in v.items()] for s, v in got.items()})
+            except Exception as e:
+                log.warning("no candle closes for %s: %s", day, e)
+        return {s: have.get(s, []) for s in syms}
 
     def history(self, sym: str) -> dict:
         return (self.feed.history.get(sym) if self.feed else None) or {}
@@ -659,9 +703,15 @@ async def broadcast(msg: dict):
 
 async def ticker():
     """Push forming candles + watchlist changes every TICK_SEC seconds."""
-    report_at = time.monotonic()
+    report_at = run_at = time.monotonic()
     while True:
         await asyncio.sleep(TICK_SEC)
+        if time.monotonic() - run_at >= 20:      # also with no page open
+            run_at = time.monotonic()
+            try:
+                await asyncio.to_thread(hub.save_runs)
+            except Exception:
+                log.exception("saving the run failed")
         if not hub.clients:
             continue
         now = time.monotonic()
@@ -1129,32 +1179,46 @@ def day_chart(sym: str, day: str, request: Request, mode: str = "live"):
     return {**data, "trades": trades}
 
 
+def _own_log(ws: Workspace, mode: str, rows: list[dict]) -> list[dict]:
+    """The trade log without the lines earlier runs of today wrote (a restart runs the day again)."""
+    eng = ws.engine
+    if not eng or not eng.cur_day or hub.own_ids(mode, eng.cur_day) is None:
+        return rows
+    keys, start = set(eng.log_keys), eng.day_from
+    return [s for s in rows if s["t"] < start or ny_date(s["t"]) != eng.cur_day
+            or (s["t"], s["symbol"], s["kind"], s["msg"]) in keys]
+
+
 @app.get("/api/replay_day")
 def replay_day(day: str, request: Request, mode: str = "live"):
     """Everything the bar replay needs for one day of this book: trades, the trade log and
     each symbol's candle closes (for open P&L at the replay time)."""
     ws = W(request)
     m = ws.mode(mode)
-    rows = hub.store.trades(m, day, day)
-    if ws.engine and ws.engine.mode == m and ws.engine.cur_day == day:
-        # today: only the engine's own trades. The book also keeps trades of earlier runs (closed as
-        # RESTART or taken with other settings); counting both doubled the replay P&L.
-        own = {t.id for st in list(ws.engine.symbols.values()) for t in list(st.trades)}
-        rows = [r for r in rows if r["id"] in own]
-    trades = _book_rows(ws, rows)
     try:
         d0 = datetime.fromisoformat(day).replace(tzinfo=NY)
     except ValueError:
-        return {"trades": [], "signals": [], "closes": {}}
-    t0, t1 = int(d0.timestamp()), int((d0 + timedelta(days=1)).timestamp())
-    sigs = _book_rows(ws, hub.store.signals_between(m, t0, t1))
-    closes = {}
+        return JSONResponse({"error": "bad date"}, status_code=400)
     eng = ws.engine
-    if eng:
-        for sym in {t["symbol"] for t in trades}:
-            bars = eng.chart(sym, hub.history(sym).get("bars")).get("bars", [])
-            closes[sym] = [[b["time"], b["close"]] for b in bars if t0 <= b["time"] < t1]
-    return {"trades": trades, "signals": sigs, "closes": closes}
+    trades = _book_rows(ws, hub.store.trades(m, day, day))
+    t0, t1 = int(d0.timestamp()), int((d0 + timedelta(days=1)).timestamp())
+    sigs = hub.store.signals_between(m, t0, t1)
+    sigs = _book_rows(ws, _own_log(ws, m, sigs))
+    closes = {}
+    for sym in {t["symbol"] for t in trades}:
+        bars = eng.chart(sym, hub.history(sym).get("bars")).get("bars", []) if eng else []
+        closes[sym] = [[b["time"], b["close"]] for b in bars if t0 <= b["time"] < t1]
+    # days (or symbols) the engine has no candles for: the closes come from Databento
+    missing = sorted(s for s, c in closes.items() if not c)
+    if missing:
+        closes.update(hub.day_closes(day, missing, int(ws.cfg["strategy"]["timeframe_min"]) * 60, d0))
+    # earlier days saved before runs were recorded may still mix two runs: tell the page
+    by, mixed = {}, 0
+    for t in sorted(trades, key=lambda t: t["entry_t"]):
+        if t["entry_t"] < by.get(t["symbol"], 0):
+            mixed += 1
+        by[t["symbol"]] = max(by.get(t["symbol"], 0), t["exit_t"] or t1)
+    return {"trades": trades, "signals": sigs, "closes": closes, "mixed": mixed}
 
 
 @app.get("/api/drawings/{sym}")
@@ -1256,7 +1320,8 @@ def trades(request: Request, mode: str | None = None, start: str | None = None, 
 @app.get("/api/signals")
 def signals(request: Request, limit: int = 300, mode: str | None = None):
     ws = W(request)
-    return _book_rows(ws, hub.store.signals(limit, ws.mode(mode or "live")))
+    m = ws.mode(mode or "live")
+    return _book_rows(ws, _own_log(ws, m, hub.store.signals(limit * 6, m))[:limit])
 
 
 @app.get("/api/report")

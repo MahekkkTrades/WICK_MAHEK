@@ -28,7 +28,7 @@ log = logging.getLogger("store")
 FIELDS = ["id", "mode", "symbol", "side", "box_id", "box_top", "box_bottom", "entry_t",
           "entry", "sl", "tp", "qty", "risk_per_share", "rr", "status", "exit_t", "exit",
           "reason", "pnl", "r_multiple", "trade_date",
-          "sl0", "qty_open", "realized", "stage", "sl_r", "fills"]
+          "sl0", "qty_open", "realized", "stage", "sl_r", "fills", "events"]
 
 SQLITE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS trades (
@@ -47,7 +47,7 @@ CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
 """
 # columns added after the first release: added to an existing database on start-up
 NEW_COLUMNS = {"sl0": "REAL", "qty_open": "INTEGER", "realized": "REAL DEFAULT 0", "stage": "INTEGER DEFAULT 0",
-               "sl_r": "REAL", "fills": "TEXT"}
+               "sl_r": "REAL", "fills": "TEXT", "events": "TEXT"}
 
 PG_SCHEMA = [
     """CREATE TABLE IF NOT EXISTS trades (
@@ -101,6 +101,9 @@ class Store:
         self.pg = self.url.startswith(("postgres://", "postgresql://"))
         self.backend = "postgres" if self.pg else "sqlite"
         self.lock = threading.RLock()            # one connection, used by one thread at a time
+        # callable(mode, day) -> (from, trade ids) of the running engine, or None (set by the hub)
+        self.own = None
+        self._runs: dict[tuple, tuple | None] = {}
         self._dirty: set[str] = set()
         self._timer: threading.Timer | None = None
         self._tlock = threading.Lock()
@@ -267,7 +270,9 @@ class Store:
                                     item.get("mode", "live"), json.dumps(extra)))
 
     def trades(self, mode: str | None = None, start: str | None = None,
-               end: str | None = None, symbol: str | None = None) -> list[dict]:
+               end: str | None = None, symbol: str | None = None, raw: bool = False) -> list[dict]:
+        """Trades of a book. A restart runs the whole day again, so the table can also hold trades of
+        earlier runs of that day; they are left out (raw=True: everything) or P&L would count twice."""
         q, args = "SELECT * FROM trades WHERE 1=1", []
         if mode:
             q += " AND mode=?"; args.append(mode)
@@ -278,7 +283,48 @@ class Store:
         if symbol:
             q += " AND symbol=?"; args.append(symbol)
         q += " ORDER BY entry_t"
-        return self._query(q, args)
+        rows = self._query(q, args)
+        return rows if raw else self._one_run(rows)
+
+    def _run_of(self, mode: str, day: str):
+        """(first second this run has seen, its trade ids) or None = not known."""
+        run = self.own(mode, day) if self.own else None
+        if run is not None:
+            return run
+        k = (mode, day)
+        if k not in self._runs:
+            v = self.get_kv(f"run:{mode}:{day}")
+            d = json.loads(v) if v else None
+            self._runs[k] = (d["from"], frozenset(d["ids"])) if d else None
+        return self._runs[k]
+
+    def save_run(self, mode: str, day: str, start: int, ids) -> None:
+        """Remember which trades belong to the run that finished (or is running) `day`."""
+        run = (int(start), frozenset(ids))
+        if self._runs.get((mode, day)) != run:
+            self._runs[(mode, day)] = run
+            self.set_kv(f"run:{mode}:{day}", json.dumps({"from": run[0], "ids": sorted(run[1])}))
+
+    def _one_run(self, rows: list[dict]) -> list[dict]:
+        runs = {k: self._run_of(*k) for k in {(r["mode"], r["trade_date"]) for r in rows}
+                if (k[0] or "").startswith(("live", "yahoo"))}
+        old = {}                       # days before runs were recorded: by symbol, to find overlaps
+        for r in rows:
+            k = (r["mode"], r["trade_date"])
+            if k in runs and runs[k] is None:
+                old.setdefault((*k, r["symbol"]), []).append(r)
+        drop = set()
+        for g in old.values():         # a RESTART trade next to another open one = left by an earlier run
+            for a in g:
+                if a["reason"] == "RESTART" and any(
+                        b is not a and b["id"] not in drop and b["entry_t"] < (a["exit_t"] or 9e12)
+                        and a["entry_t"] < (b["exit_t"] or 9e12) for b in g):
+                    drop.add(a["id"])
+        def keep(r):
+            run = runs.get((r["mode"], r["trade_date"]))
+            # trades from before the run's first record are real: this run never saw that time
+            return r["id"] not in drop and (run is None or r["id"] in run[1] or r["entry_t"] < run[0])
+        return [r for r in rows if keep(r)]
 
     def signals(self, limit: int = 300, mode: str | None = None) -> list[dict]:
         q, args = "SELECT * FROM signals", []

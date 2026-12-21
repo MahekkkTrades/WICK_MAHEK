@@ -67,6 +67,7 @@ Trade - entry_mode:
 """
 from __future__ import annotations
 
+import json
 import math
 import threading
 import time
@@ -196,6 +197,15 @@ class Trade:
     stage: int = 0                 # targets hit so far
     sl_r: float = -1.0             # current stop in R from entry (-1 = original stop, 0 = breakeven)
     fills: str = ""                # partial exits "time@price x qty (level R)" joined by "; "
+    # JSON [[t, qty_open, realized, stage, sl, sl_r, tp, rr, len(fills)], ...]: the trade after its entry
+    # and after every change, to the second, so the bar replay shows it exactly as it was
+    events: str = ""
+
+    def mark(self, ts: int):
+        ev = json.loads(self.events) if self.events else []
+        ev.append([int(ts), self.qty_open, self.realized, self.stage, self.sl, self.sl_r, self.tp, self.rr,
+                   len(self.fills)])
+        self.events = json.dumps(ev, separators=(",", ":"))
 
     def as_dict(self):
         return asdict(self)
@@ -254,9 +264,11 @@ class Engine:
         self.day_lock: dict[str, str] = {}
         self.day_tier: dict[str, bool] = {}        # first profit tier (partial close) done for the day
         self.cur_day: Optional[str] = None
+        self.day_from: int = 0              # first record of cur_day this run has seen
         # user controls (kill switch / stop for the day / manual close), time-stamped so a
         # replay after a restart repeats them at the same moment: [{t, kind, symbol}]
         self.controls: list[dict] = []
+        self.log_keys: set[tuple] = set()    # what this run logged (the store also has earlier runs)
         self._ctl_done = 0
         self.last_ts = 0
 
@@ -269,6 +281,7 @@ class Engine:
             self.day_booked.clear()
             self.day_lock.clear()
             self.day_tier.clear()
+            self.log_keys.clear()
             self._ctl_done = 0
             self.last_ts = 0
             self.cur_day = None
@@ -346,7 +359,8 @@ class Engine:
             elif self.in_session(ts):
                 st.rth_hi = h if st.rth_hi is None else max(st.rth_hi, h)
                 st.rth_lo = l if st.rth_lo is None else min(st.rth_lo, l)
-            self.cur_day = day
+            if day != self.cur_day:
+                self.cur_day, self.day_from = day, int(ts)
             self.last_ts = max(self.last_ts, ts)
             self._check_day_limits(ts, replay)
 
@@ -802,6 +816,7 @@ class Engine:
                    entry=round(entry, 4), sl=sl, tp=tp, qty=qty,
                    risk_per_share=round(risk, 4), rr=rr, trade_date=ny_date(ts),
                    sl0=sl, qty_open=qty)
+        tr.mark(ts)
         b.status, b.trade_id = "triggered", tr.id
         st.position = tr
         st.trades.append(tr)
@@ -896,6 +911,7 @@ class Engine:
         p.sl = round(p.entry + sign * new_r * p.risk_per_share, 4)
         p.rr = round(base + (n + 1) * step, 4)                # next step that moves the stop again
         p.tp = round(p.entry + sign * p.rr * p.risk_per_share, 4)
+        p.mark(ts)
         if self.store:
             self.store.upsert_trade(p)
         self._ev("trade_update", p.as_dict(), replay)
@@ -939,6 +955,7 @@ class Engine:
             nxt = f"TP -> {p.tp:.2f} ({p.rr:g}R)"
         else:                          # runner: tp/rr keep the last target reached (for display)
             nxt = "runner: no target, held until its stop, end of day, manual close, kill switch or a day limit"
+        p.mark(ts)
         if self.store:
             self.store.upsert_trade(p)
         self._ev("trade_update", p.as_dict(), replay)
@@ -1045,6 +1062,7 @@ class Engine:
         p.qty_open = left - n
         tag = f"{datetime.fromtimestamp(ts, NY):%H:%M} @ {st.last:.2f} x {n} ({reason})"
         p.fills = f"{p.fills}; {tag}" if p.fills else tag
+        p.mark(ts)
         if self.store:
             self.store.upsert_trade(p)
         self._ev("trade_update", p.as_dict(), replay)
@@ -1168,6 +1186,7 @@ class Engine:
 
     def _log(self, sym, ts, kind, msg, replay, **extra):
         item = {"symbol": sym, "t": ts, "kind": kind, "msg": msg, "mode": self.mode, **extra}
+        self.log_keys.add((int(ts), sym, kind, msg))
         if self.store:
             self.store.add_signal(item)
         self._ev("signal", item, replay)

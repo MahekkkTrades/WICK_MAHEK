@@ -306,12 +306,12 @@ function setPosition() {
   priceLines.push(candle.createPriceLine({ price: p.entry, color: css('--accent'), lineWidth: 1, lineStyle: 0, title: `${p.side} entry` }));
   priceLines.push(candle.createPriceLine({ price: p.sl, color: css('--down'), lineWidth: 1, lineStyle: 2, title: p.stage ? (p.sl_r > 0 ? `SL trail ${p.sl_r}R` : p.sl_r === 0 ? 'SL breakeven' : 'SL') : 'SL' }));
   if (!isRunner(p) && !noTarget(p)) priceLines.push(candle.createPriceLine({ price: p.tp, color: css('--up'), lineWidth: 1, lineStyle: 2, title: 'TP 1:' + p.rr }));
-  const openQ = p.stage ? p.qty_open : p.qty;
-  const last = w.last, per = p.side === 'LONG' ? last - p.entry : p.entry - last, upnl = per * openQ + (p.realized || 0);
+  const openQ = openQty(p), part = openQ < p.qty;
+  const last = w.last, per = p.side === 'LONG' ? last - p.entry : p.entry - last, upnl = per * openQ;
   card.classList.remove('hidden');
-  card.innerHTML = `<div class="t"><span class="badge ${p.side}">${p.side}</span> ${openQ}${p.stage ? '/' + p.qty : ''} × ${S.sel} @ ${fmt(p.entry)}</div>
+  card.innerHTML = `<div class="t"><span class="badge ${p.side}">${p.side}</span> ${openQ}${part ? '/' + p.qty : ''} × ${S.sel} @ ${fmt(p.entry)}</div>
     <div>SL <b class="neg">${fmt(p.sl)}</b>${p.stage ? ` (${p.sl_r === 0 ? 'breakeven' : p.sl_r <= -1 ? 'original stop' : p.sl_r + 'R'})` : ''} · ${noTarget(p) ? '<b class="pos">no target</b> (held until stop / end of day)' : isRunner(p) ? `<b class="pos">runner</b> (${runnerTxt(p)})` : `TP <b class="pos">${fmt(p.tp)}</b> (${p.rr}R)`} · risk ${fmt(p.risk_per_share)}/sh</div>
-    ${p.stage ? `<div>Booked ${p.qty - p.qty_open} sh at ${p.stage} target${p.stage > 1 ? 's' : ''}: <b class="pos">${money(p.realized)}</b></div>` : ''}
+    ${part ? `<div>Booked ${p.qty - openQ} sh${p.stage ? ` (${p.stage} target${p.stage > 1 ? 's' : ''})` : ''}: <b class="${p.realized >= 0 ? 'pos' : 'neg'}">${money(p.realized)}</b> · trade total <b class="${upnl + p.realized >= 0 ? 'pos' : 'neg'}">${money(upnl + p.realized)}</b></div>` : ''}
     <div>Open P&L <b class="${upnl >= 0 ? 'pos' : 'neg'}">${money(upnl)}</b> (${fmt(per / p.risk_per_share)}R)</div>
     ${R.on ? '<div class="muted">⏪ replay</div>' : `<button class="btn danger sm" style="margin-top:6px" onclick="closePos('${S.sel}')">Close now</button>`}`;
 }
@@ -522,48 +522,72 @@ function nyTs(day, min) {           // epoch seconds of day (YYYY-MM-DD) at min 
   return Date.parse(day + 'T00:00:00Z') / 1000 + (12 - +etHour.format(new Date(noon))) * 3600 + min * 60;
 }
 const rT = () => R.full && R.full.bars[R.ci] ? R.full.bars[R.ci].time + tf() : 0;    // close time of the last candle shown
+/* A replay time T is a candle close: everything that happened BEFORE T counts, the first trade of
+   the next candle (at exactly T) does not. The server keeps each trade's state after every change,
+   to the second; trades saved before that only have their fills to the minute. */
 function fillsUpTo(t, T) {
-  let amt = 0, n = 0, k = 0; const s = t.side === 'LONG' ? 1 : -1;
+  const s = t.side === 'LONG' ? 1 : -1, all = [];
   for (const part of (t.fills || '').split(';')) {
-    const m = part.trim().match(/^(\d\d):(\d\d) @ ([\d.]+) x (\d+)/); if (!m) continue;
-    if (nyTs(t.trade_date, +m[1] * 60 + +m[2]) > T) break;
-    amt += (+m[3] - t.entry) * s * +m[4]; n += +m[4]; k++;
+    const m = part.trim().match(/^(\d\d):(\d\d) @ ([\d.]+) x (\d+) \((.*)\)/); if (!m) continue;
+    let px = +m[3]; const r = /^([\d.]+)R$/.exec(m[5]);         // a target; booking at a day level is not one
+    if (r) { const at = t.entry + s * r[1] * t.risk_per_share; if (Math.abs(at - px) < 0.0051) px = at; }   // saved in cents: use the exact target
+    all.push({ at: nyTs(t.trade_date, +m[1] * 60 + +m[2]), n: +m[4], r: !!r, txt: part.trim(), amt: Math.round((px - t.entry) * s * m[4] * 100) / 100 });
   }
-  return { amt, n, k };
+  // partial bookings add up to exactly t.realized (the last fill of a closed trade is its exit)
+  const sold = all.reduce((a, f) => a + f.n, 0), exit = t.status === 'CLOSED' && all.length && !all[all.length - 1].r && sold === t.qty;
+  const parts = exit ? all.slice(0, -1) : all;
+  if (parts.length) { const fix = parts.filter(f => !f.r).pop() || parts[parts.length - 1]; fix.amt += (t.realized || 0) - parts.reduce((a, f) => a + f.amt, 0); }
+  const got = parts.filter(f => f.at < T);
+  return { amt: got.reduce((a, f) => a + f.amt, 0), n: got.reduce((a, f) => a + f.n, 0), k: got.filter(f => f.r).length, fills: got.map(f => f.txt).join('; ') };
 }
 function tradeAt(t, T) {            // the trade as it stood at time T (null = not entered yet)
-  if (t.entry_t > T) return null;
-  if (t.exit_t && t.exit_t <= T) return t;
+  if (t.entry_t >= T) return null;
+  if (t.exit_t && t.exit_t < T) return t;
+  const open = { ...t, status: 'OPEN', exit_t: null, exit: null, reason: null, pnl: 0, r_multiple: 0 };
+  let e = null;
+  if (t.events) for (const x of JSON.parse(t.events)) { if (x[0] >= T) break; e = x; }
+  if (e) return { ...open, qty_open: e[1], realized: e[2], stage: e[3], sl: e[4], sl_r: e[5], tp: e[6], rr: e[7], fills: (t.fills || '').slice(0, e[8]) };
   const f = fillsUpTo(t, T);
-  return { ...t, status: 'OPEN', exit_t: null, exit: null, reason: null, pnl: 0, r_multiple: 0,
-    realized: +f.amt.toFixed(2), stage: f.k, qty_open: t.qty - f.n, sl: f.k ? t.sl : (t.sl0 || t.sl), fills: '' };
+  return { ...open, realized: +f.amt.toFixed(2), stage: f.k, qty_open: t.qty - f.n, fills: f.fills,
+    sl: f.k ? t.sl : (t.sl0 || t.sl), sl_r: f.k ? t.sl_r : -1 };
 }
+/* shares still open (0 can mean "all" on very old trades that never booked a part) */
+const openQty = (t) => (t.qty_open || t.stage) ? t.qty_open : t.qty;
 function boxAt(b, T) {
   if ((b.created_t || b.t) > T) return null;
   if (b.end_t && b.end_t <= T) return b;
   return { ...b, status: 'active', end_t: null };
 }
 function priceAt(sym, T) {
-  if (sym === S.sel && R.full) { const b = R.full.bars[R.ci]; return b ? b.close : null; }
-  const arr = R.dayData?.closes?.[sym]; if (!arr || !arr.length) return null;
-  let px = null; for (const [t, c] of arr) { if (t + tf() > T) break; px = c; } return px;
+  let px = null; for (const [t, c] of R.dayData?.closes?.[sym] || []) { if (t + tf() > T) break; px = c; }
+  if (px == null && sym === S.sel && R.full) { const b = R.full.bars[R.ci]; if (b) px = b.close; }
+  return px;
 }
-async function replayDay(T) {
+let rpLoad = 0;
+async function replayDay(T) {        // trades and prices of the day on screen; false = a newer request took over
   const day = nyDayOf(T - 1);
-  if (R.day === day && R.dayData) return;
-  R.day = day; R.dayData = null;
-  try { R.dayData = await api(`/api/replay_day?day=${day}&mode=${encodeURIComponent(S.tradeMode)}`); }
-  catch { R.dayData = { trades: [], signals: [], closes: {} }; }
+  if (R.day === day && R.dayData) return true;
+  const my = ++rpLoad; R.day = day; R.dayData = null;
+  let d = null;
+  try { d = await api(`/api/replay_day?day=${day}&mode=${encodeURIComponent(S.viewDay ? S.mode : S.tradeMode)}`); } catch { }
+  if (my !== rpLoad || !R.on) return false;
+  R.dayData = d && d.trades ? d : { trades: [], signals: [], closes: {}, failed: true };
+  return true;
 }
 function replayApply() {
   if (!R.on || !R.full) return;
   const F = R.full, T = rT();
+  if (nyDayOf(T - 1) !== R.day || !R.dayData) {      // another day (also when stepping back): load it first
+    $('#kLimits').textContent = '⏪ loading…';
+    if (nyDayOf(T - 1) !== R.day) replayDay(T).then(ok => { if (ok) replayApply(); });
+    return;
+  }
   S.bars = F.bars.slice(0, R.ci + 1);
   S.swings = F.swings.filter(s => (s.confirmed_t || s.t) <= T);
   S.hSwings = F.hSwings.filter(s => (s.confirmed_t || s.t) <= T);
   S.boxes = F.boxes.map(b => boxAt(b, T)).filter(Boolean);
   S.hBoxes = F.hBoxes.map(b => boxAt(b, T)).filter(Boolean);
-  S.trades = F.trades.map(t => tradeAt(t, T)).filter(Boolean);
+  S.trades = R.dayData.trades.filter(t => t.symbol === S.sel).map(t => tradeAt(t, T)).filter(Boolean);
   swCache.key = '';
   candle.setData(S.bars); setVolume(); setEma(); setMarkers();
   setPosition();
@@ -575,33 +599,35 @@ function replayBook() {             // P&L tiles, trade log and trade list at th
   const T = rT(), dd = R.dayData; if (!dd) return;
   const rows = (dd.trades || []).map(t => tradeAt(t, T)).filter(Boolean);
   const closed = rows.filter(t => t.status === 'CLOSED'), open = rows.filter(t => t.status !== 'CLOSED');
-  let bw = 0, bl = 0, ow = 0, ol = 0;
+  let bw = 0, bl = 0, ow = 0, ol = 0, noPx = 0;
   for (const t of closed) t.pnl >= 0 ? bw += t.pnl : bl += t.pnl;
   for (const t of open) {
     const r = t.realized || 0; r >= 0 ? bw += r : bl += r;
     const px = priceAt(t.symbol, T);
-    if (px != null) { const u = (px - t.entry) * (t.side === 'LONG' ? 1 : -1) * (t.qty_open ?? t.qty); u >= 0 ? ow += u : ol += u; }
+    if (px != null) { const u = (px - t.entry) * (t.side === 'LONG' ? 1 : -1) * openQty(t); u >= 0 ? ow += u : ol += u; } else noPx++;
   }
   const wins = closed.filter(t => t.pnl > 0).length;
   const put = (id, v) => { const e = $(id); e.textContent = money(v); e.className = v > 0 ? 'pos' : v < 0 ? 'neg' : ''; };
   put('#kBooked', bw + bl); put('#kOpenPl', ow + ol); put('#kDay', bw + bl + ow + ol);
   $('#kBookedWL').innerHTML = `<span class="pos">+${money(bw)}</span> <span class="neg">${money(bl)}</span>`;
   $('#kOpenWL').innerHTML = `<span class="pos">+${money(ow)}</span> <span class="neg">${money(ol)}</span>`;
-  $('#kLimits').textContent = '⏪ replay ' + tET(T);
+  const warn = dd.failed ? 'could not load this day' : noPx ? `${noPx} open trade(s) without a price` : dd.mixed ? `${dd.mixed} overlapping old trades` : '';
+  $('#kLimits').textContent = '⏪ replay ' + tET(T) + (warn ? ' ⚠ ' + warn : '');
+  $('#kpBooked').title = `Booked by ${tET(T)}: winning ${money(bw)} + losing ${money(bl)} = ${money(bw + bl)}\n(closed trades + shares already sold from open trades)`;
+  $('#kpOpenPl').title = `Open positions at ${tET(T)}: in profit ${money(ow)} + in loss ${money(ol)} = ${money(ow + ol)}`;
+  $('#dayPill').title = `Booked ${money(bw + bl)} + open ${money(ow + ol)} at ${tET(T)} (replay)`;
   $('#kOpen').textContent = open.length;
   $('#kTrades').innerHTML = `${closed.length} <small><span class="pos">${wins}W</span>/<span class="neg">${closed.length - wins}L</span></small>`;
   $('#kWin').textContent = closed.length ? Math.round(wins / closed.length * 1000) / 10 + '%' : '—';
   renderTrades(rows.map(t => ({ ...t })), true);
   renderLog();
 }
-function replayLogs() { const T = rT(); return (R.dayData?.signals || []).filter(s => s.t <= T); }
+function replayLogs() { const T = rT(); return (R.dayData?.signals || []).filter(s => s.t < T); }
 function replayStep(n = 1) {
   if (!R.on) return;
   const last = R.full.bars.length - 1;
   if (R.ci >= last) { replayPause(); toast('⏪ Replay', 'Reached the last candle'); return; }
   R.ci = Math.min(last, R.ci + n);
-  const T = rT();
-  if (nyDayOf(T - 1) !== R.day) { replayDay(T).then(replayApply); return; }
   replayApply();
   const ts = chart.timeScale(), vr = ts.getVisibleLogicalRange();
   if (vr && R.ci > vr.to - 6) ts.scrollToPosition(6, false);     // keep the newest candle in view
@@ -629,12 +655,12 @@ async function replayBegin(time) {   // a candle was clicked: replay from there
   R.ci = Math.max(0, i); R.on = true;
   $('#rpHint').classList.add('hidden'); $('#rpCtl').classList.remove('hidden');
   $('#posCard').classList.add('hidden');
-  await replayDay(rT());
+  R.day = null; R.dayData = null;                    // always the newest trades
   replayApply();
 }
 async function replayExit() {
   replayPause();
-  R.on = false; R.picking = false; R.full = null; R.day = null; R.dayData = null;
+  rpLoad++; R.on = false; R.picking = false; R.full = null; R.day = null; R.dayData = null;
   $('#chartWrap').classList.remove('rp-picking');
   $('#replayBar').classList.add('hidden'); $('#replayBtn').classList.remove('hidden', 'on');
   if (S.viewDay) await openDayChart(S.sel, S.viewDay); else await init(true);   // back to the screen as it was
@@ -808,7 +834,7 @@ function updateWatch(snap) {
     S.lastPx[w.symbol] = w.last;
   }
   if (snap.length) renderWatch();
-  $('#kOpen').textContent = S.universe.filter(x => S.watch[x]?.position).length;
+  if (!R.on) $('#kOpen').textContent = S.universe.filter(x => S.watch[x]?.position).length;   // a replay shows its own count
 }
 
 /* ------------------------------------------------------------ log */
@@ -884,7 +910,7 @@ function renderTrades(rows, replay) {
     <td data-v="${t.entry_t}">${tETf(t.entry_t)}</td><td><b>${t.symbol}</b></td><td><span class="badge ${t.side}">${t.side}</span></td><td>${t.qty}</td>
     <td>${fmt(t.entry)}</td><td class="neg">${fmt(t.sl)}</td><td class="pos">${noTarget(t) ? 'hold' : fmt(t.tp)}</td><td>${fmt(t.risk_per_share)}</td>
     <td>${t.exit != null ? fmt(t.exit) : '—'}</td><td>${t.reason || '<b class="pos">OPEN</b>'}${t.stage ? ` <span class="muted" title="${(t.fills || '').replace(/"/g, '')}">· ${t.stage} tgt</span>` : ''}</td>
-    <td title="${(t.fills || '').replace(/"/g, '')}">${t.stage ? `${t.qty - (t.status === 'OPEN' ? t.qty_open : 0)}/${t.qty} · ${money(t.realized || 0)}` : '—'}</td>
+    <td title="${(t.fills || '').replace(/"/g, '')}">${t.stage || t.realized ? `${t.qty - (t.status === 'OPEN' ? openQty(t) : 0)}/${t.qty} · ${money(t.realized || 0)}` : '—'}</td>
     <td data-v="${t.status === 'CLOSED' ? t.pnl : ''}" class="${t.pnl > 0 ? 'pos' : t.pnl < 0 ? 'neg' : ''}">${t.status === 'CLOSED' ? money(t.pnl) : '—'}</td>
     <td data-v="${t.status === 'CLOSED' ? t.r_multiple : ''}" class="${t.r_multiple > 0 ? 'pos' : t.r_multiple < 0 ? 'neg' : ''}">${t.status === 'CLOSED' ? (t.r_multiple >= 0 ? '+' : '') + fmt(t.r_multiple) + 'R' : ''}</td>
     <td>${t.status === 'OPEN' && t.mode === S.tradeMode && !replay ? `<button class="btn danger sm" onclick="closePos('${t.symbol}')">Close</button>` : ''}</td></tr>`).join('')
@@ -1351,7 +1377,7 @@ function connect() {
   const ws = sock = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
   ws.onmessage = (e) => handle(JSON.parse(e.data));
   ws.onclose = (e) => { if (e.code === 4401) { location.href = '/login'; return; } onStatus({ state: 'error', msg: 'Disconnected from server — retrying…', feed: '' }); setTimeout(connect, 2000); };
-  ws.onopen = () => { tellServer(); init(true); };
+  ws.onopen = () => { tellServer(); if (!frozen()) init(true); };     // a replay reloads everything on exit
 }
 
 async function init(soft) {

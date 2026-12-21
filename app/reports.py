@@ -99,6 +99,7 @@ def full(trades: list[dict]) -> dict:
 
 
 def to_csv(trades: list[dict]) -> str:
+    trades = [{k: v for k, v in t.items() if k != "events"} for t in trades]   # internal, for the replay
     buf = io.StringIO()
     if not trades:   # header only, so the file still opens cleanly in Excel
         csv.writer(buf).writerow(["id", "mode", "symbol", "side", "box_id", "box_top", "box_bottom", "entry_t",

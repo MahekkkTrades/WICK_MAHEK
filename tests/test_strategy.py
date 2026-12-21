@@ -338,6 +338,44 @@ def test_long_at_the_higher_low_only():
     assert len(tr) == 1 and tr[0]["side"] == "LONG" and tr[0]["entry"] == 200.8 and tr[0]["entry_t"] == T0 + 6 * 300
 
 
+def test_events_rebuild_the_trade_at_any_time():
+    """Every change of a trade is kept to the second, so the replay shows it exactly as it was."""
+    import json
+    from app.strategy import Trade
+    t = Trade(id="x", mode="live", symbol="X", side="LONG", box_id="b", box_top=1, box_bottom=1, entry_t=T0, entry=100.0,
+              sl=99.0, tp=101.0, qty=100, risk_per_share=1.0, rr=1.0, trade_date="2026-01-05", sl0=99.0, qty_open=100)
+    t.mark(T0)
+    t.qty_open, t.realized, t.stage, t.sl, t.sl_r, t.fills = 50, 50.0, 1, 100.0, 0.0, "abc"
+    t.mark(T0 + 7)
+    assert [e[:6] for e in json.loads(t.events)] == [[T0, 100, 0.0, 0, 99.0, -1.0], [T0 + 7, 50, 50.0, 1, 100.0, 0.0]]
+    assert json.loads(t.events)[-1][8] == 3
+
+
+def test_book_counts_one_run_per_day():
+    """A restart runs the day again: trades of the earlier run are left out, but never real trades
+    from before the new run's first record."""
+    import tempfile
+    from pathlib import Path
+    from app.store import Store
+    d = Path(tempfile.mkdtemp())
+    s = Store(d / "t.db", url="")
+    row = lambda i, sym, a, b, why, day="2026-01-05", mode="live": s.upsert_trade(dict(
+        id=i, mode=mode, symbol=sym, entry_t=a, exit_t=b, status="CLOSED" if b else "OPEN", reason=why, pnl=1.0, trade_date=day))
+    ids = lambda day="2026-01-05", mode="live": {t["id"] for t in s.trades(mode, day, day)}
+    row("early", "A", 100, 150, "TP"); row("ghost", "A", 300, 400, "RESTART"); row("mine", "A", 310, 390, "SL")
+    assert ids() == {"early", "mine"}                          # run not known: only the overlapping leftover goes
+    s.own = lambda m, day: (200, {"mine"}) if day == "2026-01-05" else None
+    assert ids() == {"early", "mine"}
+    row("ghost2", "B", 500, 600, "TP")                         # closed normally, but by the earlier run
+    assert ids() == {"early", "mine"} and len(s.trades("live", raw=True)) == 4
+    s.save_run("live", "2026-01-05", 200, {"mine"})
+    s.own = None
+    assert ids() == {"early", "mine"}                          # remembered after the next restart
+    row("solo", "A", 100, 200, "RESTART", "2026-01-06"); row("next", "A", 250, 300, "TP", "2026-01-06")
+    assert ids("2026-01-06") == {"solo", "next"}               # a RESTART trade alone is a real one
+    s.db.close()
+
+
 if __name__ == "__main__":
     for n, f in list(globals().items()):
         if n.startswith("test_"):
