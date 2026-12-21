@@ -1135,7 +1135,13 @@ def replay_day(day: str, request: Request, mode: str = "live"):
     each symbol's candle closes (for open P&L at the replay time)."""
     ws = W(request)
     m = ws.mode(mode)
-    trades = _book_rows(ws, hub.store.trades(m, day, day))
+    rows = hub.store.trades(m, day, day)
+    if ws.engine and ws.engine.mode == m and ws.engine.cur_day == day:
+        # today: only the engine's own trades. The book also keeps trades of earlier runs (closed as
+        # RESTART or taken with other settings); counting both doubled the replay P&L.
+        own = {t.id for st in list(ws.engine.symbols.values()) for t in list(st.trades)}
+        rows = [r for r in rows if r["id"] in own]
+    trades = _book_rows(ws, rows)
     try:
         d0 = datetime.fromisoformat(day).replace(tzinfo=NY)
     except ValueError:
