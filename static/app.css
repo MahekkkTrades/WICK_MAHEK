@@ -112,6 +112,7 @@ input:focus, .select:focus { border-color: var(--accent); }
 .chk input { accent-color: var(--accent); }
 .sw-info { position: absolute; right: 74px; top: 8px; z-index: 4; font: 600 11px/1.5 Inter, sans-serif; background: var(--panel); border: 1px solid var(--border);
   border-radius: 6px; padding: 4px 8px; pointer-events: none; opacity: .92; }
+.st-info { top: 84px; }
 .sw-info td { padding: 0 6px; } .sw-info .h { color: #ef4444; } .sw-info .l { color: #22d3ee; }
 
 /* ---------- layout ---------- */

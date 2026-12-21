@@ -85,7 +85,7 @@
       <div><i class="sw" style="border-top:2px dotted #f59e0b"></i> PDH / PDL (yesterday's high/low)</div>
       <div><i class="sw" style="border-top:2px dotted #a78bfa"></i> PMH / PML (today's pre-market)</div>
       <div>Swings alternate: high &rarr; low &rarr; high. A second swing high before a swing low (or low before high) is an <b>intermediate</b> swing and is skipped (toggle in Strategy Settings).</div>
-      <div><b>Trend:</b> higher highs = uptrend, no shorts. Lower lows = downtrend, no longs. It turns when a candle closes beyond the last swing on the other side.</div>
+      <div><b>Structure:</b> HH + HL = bullish, long the next higher low. LH + LL = bearish, short the next lower high. Mixed = neutral, no entries.</div>
       <div>Swings = TradingView <b>Swing</b> indicator pivots (10 bars left, 10 right, source High/Low). Entry at the open of the candle right after the swing candle. SL = entry ± $1 / $2 / $3 by price, target 1:1.5, then the next swing. Note: a 10/10 swing is only confirmed 10 candles later, so live these entries are back-filled (hindsight).</div>
         </div>
       </details>
@@ -102,7 +102,7 @@
         <label class="chk" title="Update the forming 5-minute candle every second (off = candles appear only when each 5-minute bar closes)"><input type="checkbox" id="optLive" checked /> Live candle</label>
         <label class="chk" title="Show only the open trade's zone; hide earlier trades' zones and boxes"><input type="checkbox" id="optCurrent" checked /> Current trade only</label>
         <label class="chk" title="TradingView Swing indicator lines: red = swing high, cyan = swing low, extended until price crosses"><input type="checkbox" id="optLines" checked /> Swing lines</label>
-        <label class="chk" title="Show swings that got no box (trend, intermediate, range-bound, wick or key-level filter)"><input type="checkbox" id="optInvalid" /> Invalid swings</label>
+        <label class="chk" title="Show swings that got no box (structure, intermediate, range-bound, wick or key-level filter)"><input type="checkbox" id="optInvalid" /> Invalid swings</label>
         <label class="chk"><input type="checkbox" id="optEma" checked /> EMA 9/21</label>
         <label class="chk"><input type="checkbox" id="optVol" checked /> Volume</label>
         <label class="chk"><input type="checkbox" id="optZones" checked /> Trade zones</label>
@@ -131,6 +131,7 @@
         </span>
       </div>
       <div class="sw-info" id="swInfo"></div>
+      <div class="sw-info st-info" id="stInfo"></div>
     </div>
   </section>
 
@@ -242,7 +243,7 @@
           <label class="chk"><input type="checkbox" id="s_rth_only" /> Swings from regular hours only</label>
           <label class="chk"><input type="checkbox" id="s_swing_reset_daily" /> Restart swing count each day</label>
           <label class="chk" title="A swing high must be followed by a swing low (and vice versa). A second high before any low is skipped - no box, no trade."><input type="checkbox" id="s_skip_intermediate_swings" /> Skip intermediate swings (high &rarr; low &rarr; high only)</label>
-          <label class="chk" title="Uptrend = higher highs: no shorts until a candle closes below the last swing low. Downtrend = lower lows: no longs until a candle closes above the last swing high."><input type="checkbox" id="s_trend_filter_enabled" /> Trade with the trend only (no short on higher highs, no long on lower lows)</label>
+          <label class="chk" title="HH + HL = bullish: longs only, at a higher low. LH + LL = bearish: shorts only, at a lower high. Anything else = neutral: no entries. A close beyond the last HL / LH breaks the structure until new swings confirm."><input type="checkbox" id="s_trend_filter_enabled" /> Market structure decides direction (HH+HL long only, LH+LL short only)</label>
           <label class="chk" title="In a consolidation the swings are small. A swing only counts when it is at least this many times the session's average 5-minute candle range away from the previous swing on the other side; smaller ones get no box and no trade."><input type="checkbox" id="s_range_filter_enabled" /> Skip range-bound swings</label>
           <label>Min swing size (&times; avg 5m range)<input type="number" min="0" step="0.1" id="s_min_swing_atr" /></label>
         </div>

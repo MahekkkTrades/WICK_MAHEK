@@ -242,6 +242,29 @@ function setEma() {
   const on = $('#optEma').checked;
   ema9S.setData(on ? ema(S.bars, 9) : []); ema21S.setData(on ? ema(S.bars, 21) : []);
 }
+/* market structure panel: BULLISH / BEARISH / NEUTRAL, last swings and which side may trade */
+let structKey = '';
+function setStructure(allSw) {
+  const live = !R.on && !S.viewDay && S.watch[S.sel] && S.watch[S.sel].structure;
+  let x = live;
+  if (!x) {                            // replay or an earlier day: from the swings on the chart
+    const last = (k) => { for (let i = allSw.length - 1; i >= 0; i--) if (allSw[i].kind === k) return allSw[i]; return {}; };
+    const h = last('high'), l = last('low'), t = (h.tag || '') + (l.tag || '');
+    const state = t === 'HHHL' ? 'BULLISH' : t === 'LHLL' ? 'BEARISH' : 'NEUTRAL';
+    x = { state, high: h.price, low: l.price, high_tag: h.tag, low_tag: l.tag,
+      permission: { BULLISH: 'LONG ONLY', BEARISH: 'SHORT ONLY' }[state] || 'NO ENTRIES' };
+  }
+  const key = S.sel + JSON.stringify(x); if (key === structKey) return; structKey = key;
+  const col = { BULLISH: 'var(--up)', BEARISH: 'var(--down)' }[x.state] || 'var(--muted)';
+  const px = (v) => v != null ? fmt(v) : '—', p = x.permission;
+  const sig = (ok) => ok ? '<b style="color:var(--up)">allowed</b>' : '<b style="color:var(--down)">BLOCKED</b>';
+  $('#stInfo').innerHTML = `<table><tr><td colspan=2><b style="color:${col}">${x.state}</b>${x.broken ? ' <span class="muted">(structure broken)</span>' : ''}</td></tr>
+    <tr><td>Last swing high</td><td><b>${x.high_tag || '—'}</b> ${px(x.high)}</td></tr>
+    <tr><td>Last swing low</td><td><b>${x.low_tag || '—'}</b> ${px(x.low)}</td></tr>
+    <tr><td>Permission</td><td><b style="color:${col}">${p}</b></td></tr>
+    <tr><td>Long signal</td><td>${sig(p === 'LONG ONLY' || p === 'BOTH')}</td></tr>
+    <tr><td>Short signal</td><td>${sig(p === 'SHORT ONLY' || p === 'BOTH')}</td></tr></table>`;
+}
 function setMarkers() {
   const m = [];
   const allSw = [...S.hSwings, ...S.swings];
@@ -249,8 +272,8 @@ function setMarkers() {
   for (const s of allSw) {
     if (!s.boxed && (!$('#optInvalid').checked || !s.confirmed)) continue;
     m.push(s.kind === 'high'
-      ? { time: s.t, position: 'aboveBar', color: s.boxed ? css('--down') : hexA(css('--muted'), .55), shape: 'arrowDown', text: s.boxed ? 'SwH' + lvlTag(s) : '', size: s.boxed ? 1 : 0.5 }
-      : { time: s.t, position: 'belowBar', color: s.boxed ? css('--up') : hexA(css('--muted'), .55), shape: 'arrowUp', text: s.boxed ? 'SwL' + lvlTag(s) : '', size: s.boxed ? 1 : 0.5 });
+      ? { time: s.t, position: 'aboveBar', color: s.boxed ? css('--down') : hexA(css('--muted'), .55), shape: 'arrowDown', text: s.boxed ? (s.tag || 'SwH') + lvlTag(s) : (s.tag || ''), size: s.boxed ? 1 : 0.5 }
+      : { time: s.t, position: 'belowBar', color: s.boxed ? css('--up') : hexA(css('--muted'), .55), shape: 'arrowUp', text: s.boxed ? (s.tag || 'SwL') + lvlTag(s) : (s.tag || ''), size: s.boxed ? 1 : 0.5 });
   }
   const snap = (t) => t - (t % tf());
   for (const t of S.trades) {
@@ -337,7 +360,8 @@ function drawSessions(plotW, H) {
 let swCache = { key: '', lines: [] };
 function swingLines() {
   const allSw = [...S.hSwings, ...S.swings];
-  const key = S.bars.length + ':' + (S.bars.length ? S.bars[S.bars.length - 1].time : 0) + ':' + allSw.length;
+  setStructure(allSw);
+  const key = S.sel + ':' + S.bars.length + ':' + (S.bars.length ? S.bars[S.bars.length - 1].time : 0) + ':' + allSw.length;
   if (swCache.key === key) return swCache.lines;
   const idx = new Map(S.bars.map((b, i) => [b.time, i])), lines = [];
   let nh = 0, nl = 0;
@@ -378,6 +402,7 @@ function drawLoop() {
   uctx.setTransform(dpr, 0, 0, dpr, 0, 0); uctx.clearRect(0, 0, W, H);
   if (!S.bars.length) return;
   const plotW = W - chart.priceScale('right').width();
+  swingLines();                        // keeps the swing count and structure panels on this symbol
   drawSessions(plotW, H);
   octx.save(); octx.beginPath(); octx.rect(0, 0, plotW, H); octx.clip();
   const up = css('--up'), dn = css('--down'), mut = css('--muted');

@@ -14,6 +14,7 @@ CFG = {"strategy": {
     "sl_tiers": [{"min_price": 0, "max_price": 100, "offset": 1.0},
                  {"min_price": 100, "max_price": 500, "offset": 2.0},
                  {"min_price": 500, "max_price": 700, "offset": 3.0}],
+    "trend_filter_enabled": False,
     "rth_only": True, "session_start": "09:30", "session_end": "16:00",
     "entry_cutoff": "15:45", "flatten_time": "15:55", "one_trade_per_symbol": True,
     "sizing_mode": "risk", "risk_usd": 100, "fixed_qty": 100,
@@ -280,36 +281,61 @@ def test_wick_limit_under_200_and_no_tier():
     assert _high_swing(650.0, 4.0)[1]             # no row for this price: no limit
 
 
-def _second_high(price, **st):
-    """An earlier swing high at 202.5, then a swing high at `price`; returns that swing."""
-    e, ev = mk()
-    e.cfg["strategy"].update(skip_intermediate_swings=False, range_filter_enabled=False, **st)
-    base_high(e)
-    for i, p in enumerate((200.0, 199.8, 199.9)):
-        bar(e, "X", 3 + i, p, p + 0.3, p - 0.3 - i * 0.01, p + 0.1)
-    bar(e, "X", 6, 200.0, price, 199.9, price - 0.4)
-    bar(e, "X", 7, price - 0.5, price - 0.4, 199.8, 199.9)
-    return [p for p in kinds(ev, "swing") if p["kind"] == "high" and p["price"] == price][-1]
-
-
-def test_no_short_on_higher_high():
-    sw = _second_high(203.5)                      # 203.5 > 202.5: uptrend
-    assert sw["reason"] == "trend" and not sw["boxed"]
-    assert _second_high(203.5, trend_filter_enabled=False)["boxed"]
-    assert _second_high(201.5)["boxed"]           # lower high: short allowed
-
-
-def test_no_long_on_lower_low_and_trend_turns():
+def _tagged(prices, **st):
+    """Swing highs / lows ("h"/"l", price) fed one after the other; returns engine, state, tags."""
     e, _ = mk()
-    st = e.state("X")
-    e.seed_trend("X", 105.0, 100.0, "down")
-    assert "lower low" in e._trend_block(st, "low", 99.0)
-    assert "downtrend" in e._trend_block(st, "low", 99.5)    # higher low, but nothing broke yet
-    assert e._trend_block(st, "high", 104.0) == ""           # lower high in a downtrend: short ok
-    bar(e, "X", 0, 103.0, 104.6, 102.9, 104.5)
-    bar(e, "X", 1, 104.5, 104.6, 104.4, 104.5)               # closes bar 0 above the swing high 104
-    assert st.trend == "up" and e._trend_block(st, "low", 100.0) == ""
-    assert "uptrend" in e._trend_block(st, "high", 103.5)
+    e.cfg["strategy"].update(trend_filter_enabled=True, **st)
+    s = e.state("X")
+    return e, s, [e._tag_swing(s, "high" if k == "h" else "low", p) for k, p in prices]
+
+
+def test_structure_labels_and_permission():
+    e, s, tags = _tagged([("h", 100), ("l", 95), ("h", 103)])
+    assert tags == ["", "", "HH"] and e.structure(s) == "NEUTRAL"     # one higher high is not enough
+    assert "no short" in e._structure_block(s, "high", "HH")
+    assert e._tag_swing(s, "low", 97) == "HL" and e.structure(s) == "BULLISH"
+    assert e._structure_block(s, "low", "HL") == "" and e._structure_block(s, "high", "HH")
+    e, s, tags = _tagged([("h", 100), ("l", 95), ("l", 93), ("h", 98)])
+    assert tags[2:] == ["LL", "LH"] and e.structure(s) == "BEARISH"
+    assert e._structure_block(s, "high", "LH") == "" and e._structure_block(s, "low", "LL")
+    e, s, _ = _tagged([("h", 100), ("l", 95), ("h", 100), ("l", 96)])  # equal highs: mixed
+    assert e.structure(s) == "NEUTRAL"
+
+
+def test_almost_equal_highs_are_not_a_lower_high():
+    e, s, _ = _tagged([("h", 261.84), ("l", 258.94)])
+    e._atr = lambda *_: 1.5                                            # AMZN, Dec 18
+    assert e._tag_swing(s, "high", 261.82) == "EH" and e.structure(s) == "NEUTRAL"
+    assert e._tag_swing(s, "high", 261.0) == "LH"
+
+
+def test_structure_break_needs_confirmation():
+    e, s, _ = _tagged([("h", 100), ("l", 95), ("h", 103), ("l", 97)])
+    bar(e, "X", 0, 98.0, 98.2, 96.0, 96.5)
+    assert e.structure(s) == "BULLISH"                                 # candle not closed yet
+    bar(e, "X", 1, 96.5, 96.8, 96.3, 96.6)                             # bar 0 closed below the HL
+    assert s.broken == "up" and e.structure(s) == "NEUTRAL"
+    e._tag_swing(s, "low", 96.0)
+    assert e.structure(s) == "NEUTRAL"                                 # HH + LL
+    e._tag_swing(s, "high", 99.0)
+    assert e.structure(s) == "BEARISH"                                 # LH + LL confirmed
+
+
+def test_long_at_the_higher_low_only():
+    """HH then HL: the short at the HH is blocked, the long opens on the candle after the HL."""
+    e, ev = mk()
+    e.cfg["strategy"].update(trend_filter_enabled=True, entry_mode="market_next", swing_left=2, swing_right=1,
+                             min_wick=0, skip_intermediate_swings=True, range_filter_enabled=False)
+    e.seed_structure("X", 201.0, 197.0, "LH", "LL", None)
+    base_high(e)                                                       # 202.5 = HH
+    bar(e, "X", 3, 201.4, 201.6, 200.2, 200.4)
+    bar(e, "X", 4, 200.4, 200.6, 199.0, 199.4)                         # 199.0 = HL
+    bar(e, "X", 5, 199.5, 201.0, 199.3, 200.8)
+    assert not kinds(ev, "trade_open")
+    bar(e, "X", 6, 200.8, 201.2, 200.6, 201.0)
+    assert [(p["kind"], p["tag"], p["boxed"]) for p in kinds(ev, "swing")] == [("high", "HH", False), ("low", "HL", True)]
+    tr = kinds(ev, "trade_open")
+    assert len(tr) == 1 and tr[0]["side"] == "LONG" and tr[0]["entry"] == 200.8 and tr[0]["entry_t"] == T0 + 6 * 300
 
 
 if __name__ == "__main__":

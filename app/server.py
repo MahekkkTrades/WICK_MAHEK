@@ -92,7 +92,7 @@ def _defaults(cfg: dict) -> dict:
     # range-bound swings: a swing must move at least k x the session's average 5m range from the previous one
     s.setdefault("range_filter_enabled", True)
     s.setdefault("min_swing_atr", 1.5)
-    # trade with the trend: no shorts while the stock makes higher highs, no longs on lower lows
+    # market structure: HH + HL = long only, LH + LL = short only, mixed = no entries
     s.setdefault("trend_filter_enabled", True)
     cfg["universe"] = sorted(dict.fromkeys(x.strip().upper() for x in cfg.get("universe", []) if x.strip()))
     return cfg
@@ -159,7 +159,7 @@ class Fanout:
         self.hub = hub
         self.lock = threading.RLock()
         self.seeds: dict[str, tuple[float, float]] = {}
-        self.trends: dict[str, tuple] = {}      # last swing high, low and trend of the earlier days
+        self.structures: dict[str, tuple] = {}  # market structure at the end of the earlier days
         self.clear_buffer()
         self.last_clock = 0
 
@@ -227,16 +227,16 @@ class Fanout:
         for _, eng in self._engines():
             eng.seed_prev_day(sym, high, low)
 
-    def seed_trend(self, sym, swing_hi, swing_lo, trend):
-        self.trends[sym] = (swing_hi, swing_lo, trend)
+    def seed_structure(self, sym, *structure):
+        self.structures[sym] = structure
         for _, eng in self._engines():
-            eng.seed_trend(sym, swing_hi, swing_lo, trend)
+            eng.seed_structure(sym, *structure)
 
     def _seed(self, eng: Engine):
         for sym, (hi, lo) in self.seeds.items():
             eng.seed_prev_day(sym, hi, lo)
-        for sym, tr in self.trends.items():
-            eng.seed_trend(sym, *tr)
+        for sym, x in self.structures.items():
+            eng.seed_structure(sym, *x)
 
     def keep_trades_from(self, day):
         for _, eng in self._engines():
