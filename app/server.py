@@ -30,8 +30,8 @@ from fastapi.staticfiles import StaticFiles
 from . import reports, sectors
 from .auth import Auth
 from .spx_iv import SpxIV
-from .feeds import DatabentoFeed, SimFeed, YahooLiveFeed, run_backtest
-from .omnitrix import PUSHED, push_sig
+from .feeds import DatabentoFeed, OmnitrixLiveFeed, SimFeed, YahooLiveFeed, run_backtest
+from .omnitrix import PUSHED, OmnitrixClient, push_sig, relay_path
 from .store import Store
 from .strategy import DEFAULT_SCALE_PLAN, Engine, NY, settle_trade, _hm, ny_date
 
@@ -304,8 +304,10 @@ class Hub:
         self.feed_syms: set = set()
         self.feed_status = {"feed": "-", "state": "idle", "msg": ""}
         self.restart_lock = threading.Lock()
+        # backup feeds (OMNITRIX, Yahoo) when Databento refuses the key or the live licence
         self.fallback = os.getenv("FALLBACK_TO_YAHOO", "1").strip() not in ("0", "false", "no")
         self.fallback_reason = ""
+        self.key_watch = False
         self.last_report_day = None
         self.day_cache: dict[tuple, dict] = {}
 
@@ -380,6 +382,16 @@ class Hub:
             self.fallback_reason = "Databento live license missing - using Yahoo"
             log.warning("Databento: %s -> falling back to Yahoo 1-minute feed", st.get("msg"))
             threading.Thread(target=self.start_feed, daemon=True).start()
+        elif (st.get("feed") == "databento" and st.get("state") == "error" and self.fallback
+                and self.feed_mode == "live" and "auth" in st.get("msg", "").lower()):
+            # Databento refuses the key: keep running on OMNITRIX (Yahoo where it is not available)
+            self.feed_mode = "switching"   # late Databento messages are ignored from here
+            threading.Thread(target=self._auth_fallback, daemon=True).start()
+        elif st.get("feed") == "omnitrix" and st.get("gone") and self.feed_mode == "omnitrix" and self.fallback:
+            self.feed_mode = "switching"   # OMNITRIX was closed: Yahoo until it is open again
+            threading.Thread(target=self._auth_fallback, daemon=True).start()
+        elif st.get("feed") in ("omnitrix", "yahoo") and self.feed_mode != st.get("feed"):
+            return                         # late message of a feed we already left
         if st.get("state") not in ("live", "closed"):
             self.save_runs()               # the feed stops: keep what this run traded so far
         self.feed_status = st
@@ -391,6 +403,74 @@ class Hub:
             self.emit_all("resync", {})
 
     # -------------------------------------------------------------- feed
+    @staticmethod
+    def _omx_open() -> bool:
+        if relay_path() is None:
+            return False
+        omx = OmnitrixClient()
+        try:
+            omx.call("get_app_state", {})
+            return True
+        except Exception:
+            return False
+        finally:
+            omx.close()
+
+    def _auth_fallback(self):
+        """Databento refuses the key: OMNITRIX if it is open here, else Yahoo."""
+        mode = "omnitrix" if self._omx_open() else "yahoo"
+        self.fallback_reason = "Databento refuses the API key" + (
+            ", OMNITRIX is closed" if mode == "yahoo" and relay_path() is not None else "")
+        log.warning("%s -> live data from %s", self.fallback_reason, mode)
+        self.feed_mode = mode
+        self.start_feed()
+        if not self.key_watch:
+            self.key_watch = True
+            threading.Thread(target=self._watch_key, daemon=True, name="key-watch").start()
+
+    @staticmethod
+    def _env_key() -> str:
+        """The key as saved now: a new key in .env works without a restart."""
+        try:
+            from dotenv import dotenv_values
+            k = (dotenv_values(ROOT / ".env").get("DATABENTO_API_KEY") or "").strip()
+        except Exception:
+            k = ""
+        return k or os.getenv("DATABENTO_API_KEY", "").strip()
+
+    def _watch_key(self):
+        """While a backup feed runs: go back to Databento as soon as it accepts the key,
+        and from Yahoo to OMNITRIX when that is opened."""
+        import databento as db
+        tried, at, omx_at = self.key, time.time(), time.time()
+        try:
+            while self.feed_mode in ("omnitrix", "yahoo", "switching"):
+                time.sleep(10)
+                if self.feed_mode == "yahoo" and time.time() - omx_at >= 30:
+                    omx_at = time.time()
+                    if self.feed_status.get("state") == "live" and self._omx_open() and self.feed_mode == "yahoo":
+                        self.feed_mode = "switching"
+                        self._auth_fallback()
+                k = self._env_key()
+                if not k or (k == tried and time.time() - at < 600):
+                    continue
+                tried, at = k, time.time()
+                try:
+                    db.Historical(k).metadata.get_dataset_range(dataset=self.dataset)
+                except Exception as e:
+                    log.info("Databento still refuses the key: %s", e.__class__.__name__)
+                    continue
+                if self.feed_mode not in ("omnitrix", "yahoo"):
+                    return                     # changed by hand meanwhile
+                log.info("Databento accepts the key again - switching back")
+                self.key, self.fallback_reason = k, ""
+                self.iv.key = k
+                self.feed_mode = "live"
+                self.start_feed()
+                return
+        finally:
+            self.key_watch = False
+
     def start_feed(self):
         with self.restart_lock:
             if self.feed:
@@ -398,7 +478,7 @@ class Hub:
                 old.stop()                       # closes its Databento session at once
                 if old.thread and old.thread is not threading.current_thread():
                     old.thread.join(timeout=15)  # never two live sessions at the same time
-            self.trade_mode = "live" if self.feed_mode in ("live", "yahoo") else "sim"
+            self.trade_mode = "live" if self.feed_mode in ("live", "yahoo", "omnitrix") else "sim"
             self.fan = Fanout(self)
             for ws in list(self.workspaces.values()):
                 ws.engine = self.new_engine(ws)
@@ -411,6 +491,9 @@ class Hub:
                     return
                 self.feed = DatabentoFeed(self.fan, syms, self.on_status, self.key,
                                           self.dataset, self.schema, self.history_days)
+            elif self.feed_mode == "omnitrix":
+                self.feed = OmnitrixLiveFeed(self.fan, syms, self.on_status, self.key, self.dataset,
+                                             self.schema, self.history_days, self.fallback_reason)
             elif self.feed_mode == "yahoo":
                 self.feed = YahooLiveFeed(self.fan, syms, self.on_status, self.fallback_reason)
             else:

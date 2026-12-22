@@ -103,6 +103,9 @@ class OmnitrixClient:
                         self._start()
                     res = self._rpc("tools/call", {"name": tool, "arguments": args})
                     text = "".join(c.get("text", "") for c in res.get("content", []) if c.get("type") == "text")
+                    if res.get("isError") and "not running" in text.lower():
+                        # the relay answers for a closed terminal: that is a lost link, not "no data"
+                        raise ConnectionError("OMNITRIX is closed on this PC (or its AI bridge is off)")
                     if res.get("isError"):
                         raise NoData(text or "OMNITRIX has no data")
                     return json.loads(text)
@@ -156,11 +159,13 @@ class OmnitrixClient:
         """True when OMNITRIX holds this symbol's full history (it was opened on a chart);
         otherwise it only has what streamed in since OMNITRIX started."""
         try:
-            b = self.bars(sym, "5m", 300)      # ~25 hours: a loaded symbol reaches into yesterday
+            b = self.bars(sym, "5m", 1000)
         except NoData:
             return False
         start_today = datetime.now(NY).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-        return bool(b) and b[0][0] < start_today
+        # it must reach the previous regular session; last night's overnight bars are not enough
+        rth = lambda d: 9 * 60 + 30 <= d.hour * 60 + d.minute < 16 * 60
+        return any(x[0] < start_today and rth(datetime.fromtimestamp(x[0], NY)) for x in b)
 
     def load_history(self, symbols: list[str], progress=None) -> list[str]:
         """Make OMNITRIX fetch the full history of these symbols from its server.

@@ -338,6 +338,10 @@ class DatabentoFeed(BaseFeed):
                 events += [(b[0], sym, b[1:]) for sym, bars in omx5.items() for b in bars
                            if (sym, b[0]) in slots]
                 events.sort(key=lambda e: e[0])
+        self._apply_history(h_engine, events)
+
+    def _apply_history(self, h_engine: Engine, events: list[tuple]):
+        """Run the earlier days through their own engine: chart context, PDH/PDL and structure."""
         for t, sym, (o, h, l, c, v) in events:
             h_engine.on_subbar(sym, t, o, h, l, c, v, replay=True)
         h_engine.flush()
@@ -442,7 +446,7 @@ class DatabentoFeed(BaseFeed):
                            "screener, e.g. on Render, may be using it)")
                     log.warning("%s - retrying in %ss", msg, wait)
                 else:
-                    log.exception("databento feed error")
+                    log.exception("%s feed error", self.name)
                 self.set_status("error", f"{msg} - retrying in {wait}s")
                 if self.stop_evt.wait(wait):
                     return
@@ -482,6 +486,111 @@ class DatabentoFeed(BaseFeed):
             if "replay" in str(msg).lower() and "complete" in str(msg).lower() and self.replaying:
                 self.replaying = False
                 self.set_status("live", f"Streaming live ({self.records:,} records replayed)", resync=True)
+
+
+# ------------------------------------------------------- omnitrix (whole day, polling)
+class OmnitrixLiveFeed(DatabentoFeed):
+    """Backup live feed while Databento refuses the key: OMNITRIX 1-minute bars for the whole day.
+
+    Only COMPLETED minutes are fed, so candles, swings, entries and stops run the same code as with
+    Databento; what happens inside a minute is only known when it ends (stop first, as always)."""
+    name = "omnitrix"
+    POLL, SETTLE = 5, 3          # seconds between polls / until a finished minute is complete
+
+    def __init__(self, engine, symbols, status_cb, key: str, dataset: str, schema: str, history_days: int,
+                 reason: str = ""):
+        super().__init__(engine, symbols, status_cb, key, dataset, schema, history_days)
+        self.reason = reason
+
+    @staticmethod
+    def _ext(t: int) -> bool:    # 04:00-20:00 ET, the hours Databento has (no overnight session)
+        d = datetime.fromtimestamp(t, NY)
+        return 4 <= d.hour < 20
+
+    def run(self):
+        if not self.symbols:
+            self.set_status("idle", "Universe is empty")
+            return
+        note = f" ({self.reason})" if self.reason else ""
+        if not self._omx_prepare():
+            self.set_status("error", "OMNITRIX is not answering - open OMNITRIX on this PC", gone=True)
+            raise ConnectionError("OMNITRIX is not answering - open OMNITRIX on this PC")
+        self.set_status("replay", "OMNITRIX: loading the last days + today so far..." + note)
+        day0 = int(datetime.now(NY).replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+        m5 = {s: [b for b in bars if self._ext(b[0])] for s, bars in self._omx_bars("5m", 1000).items()}
+        self.pm5 = {s: {b[0]: b for b in bars if b[0] < day0 and self._pm(b[0])} for s, bars in m5.items()}
+        h_engine = Engine(self.engine.cfg, lambda *_: None, store=None, mode="history")
+        self._apply_history(h_engine, sorted(((b[0], s, b[1:]) for s, bars in m5.items() for b in bars if b[0] < day0),
+                                             key=lambda e: (e[0], e[1])))
+        limit = int(time.time()) - self.SETTLE
+        m1 = {s: [b for b in bars if b[0] >= day0 and self._ext(b[0]) and b[0] + 60 <= limit]
+              for s, bars in self._omx_bars("1m", 1000).items()}
+        rows, self.last_fed = [], {}
+        for s in self.symbols:
+            mins = m1.get(s, [])
+            # minutes OMNITRIX only keeps as 5-minute bars (before it first saw the symbol today)
+            first = (mins[0][0] + 299) // 300 * 300 if mins else limit // 300 * 300
+            rows += [(b[0], s, b) for b in m5.get(s, []) if day0 <= b[0] and b[0] + 300 <= first]
+            rows += [(b[0], s, b) for b in mins if b[0] >= first or not m5.get(s)]
+        self.replaying = True
+        rows.sort(key=lambda r: (r[0], r[1]))
+        for t, s, b in rows:
+            if self.stop_evt.is_set():
+                return
+            self.engine.on_subbar(s, *b, replay=True)
+            self._fed(s, b)
+        self.replaying = False
+        if not rows and self._ext(int(time.time())) and datetime.now(NY).weekday() < 5:
+            log.warning("OMNITRIX has no bars of today yet")
+        self.engine.on_clock(limit // 60 * 60 + 1, replay=True)
+        ok = f"OMNITRIX 1-minute bars, {len({r[1] for r in rows})} of {len(self.symbols)} symbols" + note
+        self.set_status("live", ok, resync=True)
+        if os.getenv("PREMARKET_PUSH_URL") and self.pusher is None:
+            self.pusher = threading.Thread(target=self._push_loop, daemon=True, name="premarket-push")
+            self.pusher.start()
+        lost = 0
+        while not self.stop_evt.wait(self.POLL):
+            now = int(time.time())
+            limit, new = now - self.SETTLE, []
+            behind = now - min([self.last_fed.get(s, 0) for s in self.symbols] or [0])
+            n = 8 if now - max(self.last_fed.values(), default=0) < 300 else min(1000, behind // 60 + 5)
+            try:
+                got = self._omx_bars("1m", n)
+                lost = 0
+            except Exception as e:             # keep the day's state; catch up when it is back
+                lost = lost or now
+                log.warning("OMNITRIX: %s", e)
+                self.set_status("error", "OMNITRIX is not answering" + (" for a minute" if now - lost >= 60 else " - trying again")
+                                + " - open OMNITRIX on this PC", gone=now - lost >= 60)
+                continue
+            for s, bars in got.items():
+                new += [(b[0], s, b) for b in bars
+                        if b[0] > self.last_fed.get(s, day0 - 1) and b[0] + 60 <= limit and self._ext(b[0])]
+            for t, s, b in sorted(new, key=lambda r: (r[0], r[1])):
+                self.engine.on_subbar(s, *b, replay=False)
+                self._fed(s, b)
+            self.engine.on_clock(limit // 60 * 60 + 1)       # every minute before this one is in
+            d = datetime.now(NY)
+            late = now - max(self.last_fed.values(), default=now)
+            open_ = d.weekday() < 5 and 9 * 60 + 33 <= d.hour * 60 + d.minute < 16 * 60
+            state = "error" if open_ and late > 240 else "live"
+            if state != self.status.get("state"):
+                self.set_status(state, ok if state == "live" else f"OMNITRIX: no new bars for {late // 60} min")
+
+    def _fed(self, sym: str, b: tuple):
+        self.last_fed[sym] = b[0]
+        if self._pm(b[0]):
+            self.pm1.setdefault(sym, {})[b[0]] = b
+
+    @staticmethod
+    def _pm(t: int) -> bool:
+        d = datetime.fromtimestamp(t, NY)
+        return 4 * 60 <= d.hour * 60 + d.minute < 9 * 60 + 30
+
+    def stop(self):
+        super().stop()
+        if self.omx is not None:
+            self.omx.close()
 
 
 # ------------------------------------------------------- yahoo (free, polling)

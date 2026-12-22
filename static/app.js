@@ -1297,7 +1297,7 @@ $('#fitBtn').onclick = () => chart.timeScale().fitContent();
 /* ------------------------------------------------------------ websocket */
 function onStatus(st) {
   const pill = $('#statusPill'); pill.className = 'status-pill ' + st.state;
-  $('#statusText').textContent = `${st.feed === 'simulator' ? 'SIM' : st.feed === 'databento' ? 'DATABENTO' : st.feed === 'yahoo' ? 'YAHOO' : ''} · ${st.state.toUpperCase()} — ${st.msg || ''}`;
+  $('#statusText').textContent = `${st.feed === 'simulator' ? 'SIM' : st.feed === 'databento' ? 'DATABENTO' : st.feed === 'yahoo' ? 'YAHOO' : st.feed === 'omnitrix' ? 'OMNITRIX' : ''} · ${st.state.toUpperCase()} — ${st.msg || ''}`;
   $('#statusPill').title = st.msg || '';
 }
 function handle(msg) {
