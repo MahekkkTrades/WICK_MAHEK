@@ -306,7 +306,8 @@ class Hub:
         self.store.own = self.own_ids
         sectors.init_sectors(self.store)
         self.key, self.key_var = find_key()
-        log.info("Databento key: %s", f"from {self.key_var!r}" if self.key else "none found")
+        log.info("Databento key: %s", "none found" if not self.key else "found" if self.key_var == "DATABENTO_API_KEY"
+                 else "found under a misspelled variable name - rename it to DATABENTO_API_KEY")
         self.dataset = os.getenv("DATABENTO_DATASET", "XNAS.ITCH").strip()
         self.schema = os.getenv("DATABENTO_SCHEMA", "ohlcv-1s").strip()
         self.iv = SpxIV(self.store, self.key if self.key.startswith("db-") else "", self.emit_all)
@@ -1184,7 +1185,8 @@ def state(request: Request):
         "config": ws.cfg,
         "feed_mode": hub.feed_mode,
         "has_key": bool(hub.key),
-        "key_var": hub.key_var,          # which variable held it (never the key itself)
+        # whether the key sat under its exact name; the name itself is never shown (it may hold a pasted key)
+        "key_name_ok": hub.key_var == "DATABENTO_API_KEY" if hub.key else None,
         "dataset": hub.dataset,
         "schema": hub.schema,
         "status": status,
