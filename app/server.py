@@ -37,6 +37,25 @@ from .strategy import DEFAULT_SCALE_PLAN, Engine, NY, settle_trade, _hm, ny_date
 
 ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT / ".env")
+load_dotenv("/etc/secrets/.env")      # Render "Secret Files" (a file named .env)
+
+
+def find_key() -> tuple[str, str]:
+    """(Databento key, where it was found). DATABENTO_API_KEY first; a variable saved under a
+    slightly different name (lower case, spaces, typo) or with quotes around it works too."""
+    import re
+    clean = lambda v: (v or "").strip().strip("\"'").strip()
+    k = clean(os.getenv("DATABENTO_API_KEY"))
+    if k:
+        return k, "DATABENTO_API_KEY"
+    for name, v in sorted(os.environ.items()):
+        n = re.sub(r"[^A-Z]", "", name.upper())
+        if ("DATABENTO" in n or n in ("APIKEY", "DBKEY")) and clean(v).startswith("db-"):
+            return clean(v), name
+    for name, v in sorted(os.environ.items()):
+        if re.fullmatch(r"db-[A-Za-z0-9]{20,40}", clean(v)):
+            return clean(v), name
+    return "", ""
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("server")
 
@@ -286,7 +305,8 @@ class Hub:
                 self.workspace(f"u:{u['name']}")
         self.store.own = self.own_ids
         sectors.init_sectors(self.store)
-        self.key = os.getenv("DATABENTO_API_KEY", "").strip()
+        self.key, self.key_var = find_key()
+        log.info("Databento key: %s", f"from {self.key_var!r}" if self.key else "none found")
         self.dataset = os.getenv("DATABENTO_DATASET", "XNAS.ITCH").strip()
         self.schema = os.getenv("DATABENTO_SCHEMA", "ohlcv-1s").strip()
         self.iv = SpxIV(self.store, self.key if self.key.startswith("db-") else "", self.emit_all)
@@ -436,7 +456,7 @@ class Hub:
             k = (dotenv_values(ROOT / ".env").get("DATABENTO_API_KEY") or "").strip()
         except Exception:
             k = ""
-        return k or os.getenv("DATABENTO_API_KEY", "").strip()
+        return k or find_key()[0]
 
     def _watch_key(self):
         """While a backup feed runs: go back to Databento as soon as it accepts the key,
@@ -1164,6 +1184,7 @@ def state(request: Request):
         "config": ws.cfg,
         "feed_mode": hub.feed_mode,
         "has_key": bool(hub.key),
+        "key_var": hub.key_var,          # which variable held it (never the key itself)
         "dataset": hub.dataset,
         "schema": hub.schema,
         "status": status,
