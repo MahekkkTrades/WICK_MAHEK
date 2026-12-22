@@ -30,6 +30,10 @@ def _price(v) -> float:
     return v * PX if isinstance(v, int) else float(v)
 
 
+class Reattach(Exception):
+    """OMNITRIX is open again: rebuild today with its premarket (not an error)."""
+
+
 # --------------------------------------------------------------------- base
 class BaseFeed:
     name = "base"
@@ -92,6 +96,9 @@ class DatabentoFeed(BaseFeed):
         else:
             self.omx = PUSHED                    # a server (Render): bars pushed up by the OMNITRIX PC
         self.push_waiting = False                # started before any pushed bars arrived
+        self.omx_lost = False                    # OMNITRIX stopped answering during this run
+        self.omx_check = 0.0                     # last time a closed OMNITRIX was looked for
+        self.reattached = 0.0                    # last rebuild because OMNITRIX came back
         self.pm1: dict[str, dict[int, tuple]] = {}   # OMNITRIX premarket fed today (to push up)
         self.pm5: dict[str, dict[int, tuple]] = {}   # OMNITRIX premarket of earlier days (5-min)
         self.pusher: threading.Thread | None = None
@@ -126,6 +133,7 @@ class DatabentoFeed(BaseFeed):
             return True
         except Exception as e:
             log.info("OMNITRIX not used: %s", e)
+            self.omx_lost = True
             self.set_status("loading", "OMNITRIX not reachable - premarket from Databento")
             self.omx.close()
             return False
@@ -156,6 +164,7 @@ class DatabentoFeed(BaseFeed):
             omx = self._omx_bars("1m", 1000)
         except Exception as e:
             log.info("OMNITRIX stopped answering: %s", e)
+            self.omx_lost = True
             return None
         # Databento's historical 1-minute bars for the same window (free on this plan); its data
         # arrives a few minutes late, the live replay covers the rest.
@@ -216,6 +225,7 @@ class DatabentoFeed(BaseFeed):
                             self.pm1.setdefault(sym, {})[b[0]] = b
             except Exception as e:
                 log.warning("OMNITRIX stopped answering (%s) - premarket back to Databento", e)
+                self.omx_lost = True
                 self.set_status("live", "OMNITRIX stopped answering - premarket from Databento")
                 self._omx_finish()
                 return
@@ -358,7 +368,7 @@ class DatabentoFeed(BaseFeed):
         if not self.symbols:
             self.set_status("idle", "Universe is empty")
             return
-        self.omx_note = ""
+        self.omx_note, self.omx_lost = "", False
         use_omx = self._omx_prepare()
         if self.stop_evt.is_set():
             return
@@ -405,11 +415,33 @@ class DatabentoFeed(BaseFeed):
                 if self.replaying and (self.last_rec_ts >= nowt - 20 or nowt - self.connect_wall > 8 and self.records == 0):
                     self.replaying = False
                     self.set_status("live", f"Streaming live ({self.records:,} records replayed)", resync=True)
+                if not self.replaying and self._omx_back(nowt):
+                    raise Reattach()
                 if not self.replaying:
                     # OMNITRIX minutes arrive a few seconds after they end: close candles a bit later
                     self.engine.on_clock(int(nowt) - (20 if self.omx_live and not self.omx_done else 0))
         finally:
             self._close_client()
+
+    def _omx_back(self, now: float) -> bool:
+        """True when OMNITRIX, closed when this run started (or since), answers again on a
+        trading day: today is then rebuilt with its premarket. Checked every 30 seconds."""
+        if not isinstance(self.omx, OmnitrixClient) or not self.omx_lost:
+            return False
+        d = datetime.now(NY)
+        if d.weekday() >= 5 or not (4 * 60 <= d.hour * 60 + d.minute < 16 * 60):
+            return False
+        if now - self.omx_check < 30 or now - self.reattached < 600:
+            return False
+        self.omx_check = now
+        try:
+            self.omx.call("get_app_state", {})
+        except Exception:
+            self.omx.close()
+            return False
+        log.info("OMNITRIX is open again - rebuilding today with its premarket")
+        self.set_status("loading", "OMNITRIX is open again - loading its premarket...")
+        return True
 
     def _close_client(self):
         """Close the live session now and wait (briefly) until Databento has released it."""
@@ -440,6 +472,13 @@ class DatabentoFeed(BaseFeed):
                 if self.stop_evt.is_set() or sys.is_finalizing():
                     return          # the app is shutting down: nothing to report or retry
                 self._close_client()
+                if isinstance(e, Reattach):    # not an error: run today again right away
+                    self.reattached = time.time()
+                    self.engine.reset_stream_state()
+                    self.records, self.last_rec_ts, self.omx_lost = 0, 0, False
+                    with self.omx_lock:
+                        self.omx_live, self.omx_done, self.omx_hold = False, True, []
+                    continue
                 msg = str(e)
                 if "connection limit" in msg.lower():
                     msg = ("Databento: too many open live connections for this key (another copy of the "
