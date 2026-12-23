@@ -85,7 +85,8 @@
       <div><i class="sw" style="border-top:2px dotted #f59e0b"></i> PDH / PDL (yesterday's high/low)</div>
       <div><i class="sw" style="border-top:2px dotted #a78bfa"></i> PMH / PML (today's pre-market)</div>
       <div>Swings alternate: high &rarr; low &rarr; high. A second swing high before a swing low (or low before high) is an <b>intermediate</b> swing and is skipped (toggle in Strategy Settings).</div>
-      <div><b>Structure:</b> HH + HL = bullish, long the next higher low. LH + LL = bearish, short the next lower high. Mixed = neutral, no entries.</div>
+      <div><b>Structure</b> (only when switched on in Strategy Settings): HH + HL = bullish, long the next higher low. LH + LL = bearish, short the next lower high. Mixed = neutral, no entries.</div>
+      <div><i class="sw" style="background:#fff3bf;border:1px solid #e6cf6b"></i> Pale yellow stock = 2 stop-losses today, not traded again until tomorrow</div>
       <div>Swings = TradingView <b>Swing</b> indicator pivots (10 bars left, 10 right, source High/Low). Entry at the open of the candle right after the swing candle. SL = entry ± $1 / $2 / $3 by price, target 1:1.5, then the next swing. Note: a 10/10 swing is only confirmed 10 candles later, so live these entries are back-filled (hindsight).</div>
         </div>
       </details>
@@ -267,6 +268,16 @@
           <label class="chk"><input type="checkbox" id="s_runner_trail_enabled" /> Trail the runner's stop</label>
           <label>Trail step (R)<input type="number" id="s_runner_trail_step_r" step="0.25" min="0.1" title="Each time the runner gains this much more, its stop moves up by the same amount. 0.5 with a last target of 2R: 2.5R -> SL 2R, 3R -> SL 2.5R ..." /></label>
           <div class="muted sm-t" id="scaleHint"></div>
+        </div>
+        <div class="set-card">
+          <h4>Which stocks may trade</h4>
+          <label class="chk" title="ATR(14) on daily candles, in dollars, from completed days only (the TradingView daily ATR)."><input type="checkbox" id="s_atr_filter_enabled" /> Only stocks with a daily ATR above the minimum</label>
+          <label>Daily ATR above ($)<input type="number" min="0" step="0.5" id="s_min_atr_usd" /></label>
+          <label class="chk" title="Checked right before every entry. A stock whose bid / ask is not known is not traded."><input type="checkbox" id="s_spread_filter_enabled" /> No entry when the bid-ask spread is too wide</label>
+          <label>Max spread ($)<input type="number" min="0" step="0.05" id="s_max_spread_usd" /></label>
+          <label class="chk" title="Counts trades closed at their full stop-loss. A trailed or breakeven stop after a target does not count."><input type="checkbox" id="s_sl_block_enabled" /> Stop trading a stock for the day after stop-losses</label>
+          <label>Stop-losses per stock / day<input type="number" min="1" step="1" id="s_sl_block_count" /></label>
+          <div class="muted sm-t">A stock that is out for the day is pale yellow in the universe. Hover any stock to see its ATR and why it is not traded.</div>
         </div>
         <div class="set-card">
           <h4>Daily limits <small>(all symbols, booked + open P&amp;L)</small></h4>

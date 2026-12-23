@@ -91,7 +91,8 @@ def backtest(cfg: dict, store, syms: list[str], start: str, end: str, progress, 
         return {"ok": False, "msg": f"Yahoo only has 1-minute data for {days[0]} .. {days[-1]}"}
     i0 = days.index(sel[0])
     prev = days[i0 - 1] if i0 > 0 else None
-    eng = Engine(cfg, lambda *_: None, store=None, mode=mode)
+    from .feeds import backtest_market
+    eng = Engine(cfg, lambda *_: None, store=None, mode=mode, market=backtest_market(store, syms, sel[0], sel[-1]))
     keep = {d for d in days[max(0, i0 - 1):days.index(sel[-1]) + 1]}
     rows = sorted(((b[0], s, b) for s, v in data.items() for b in v
                    if datetime.fromtimestamp(b[0], NY).strftime("%Y-%m-%d") in keep), key=lambda r: (r[0], r[1]))

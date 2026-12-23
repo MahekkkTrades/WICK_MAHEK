@@ -73,6 +73,7 @@ import threading
 import time
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
+from functools import lru_cache
 from typing import Callable, Optional
 from zoneinfo import ZoneInfo
 
@@ -93,18 +94,25 @@ DEFAULT_SCALE_PLAN = [
 NY = ZoneInfo("America/New_York")
 
 
+@lru_cache(256)
 def _hm(s: str) -> int:
     h, m = s.split(":")
     return int(h) * 60 + int(m)
 
 
+@lru_cache(8192)
+def _ny(minute: int) -> tuple[int, str]:
+    """(minute of the day, date) in New York; every record of the same minute shares one answer."""
+    d = datetime.fromtimestamp(minute * 60, NY)
+    return d.hour * 60 + d.minute, d.strftime("%Y-%m-%d")
+
+
 def ny_minutes(ts: int) -> int:
-    d = datetime.fromtimestamp(ts, NY)
-    return d.hour * 60 + d.minute
+    return _ny(int(ts) // 60)[0]
 
 
 def ny_date(ts: int) -> str:
-    return datetime.fromtimestamp(ts, NY).strftime("%Y-%m-%d")
+    return _ny(int(ts) // 60)[1]
 
 
 def tier_value(tiers: list, price: float, key: str) -> Optional[float]:
@@ -228,6 +236,7 @@ class SymbolState:
         self.swing_bars: list[Bar] = []    # bars used for swing math (RTH filtered)
         self.subs: list[tuple] = []        # recent sub-bars (ts,o,h,l,c) for back-filled entries
         self.last_exit_t: int = 0
+        self.sl_hits: int = 0              # full stop-losses ("SL") of the current day
         self.last_swing_kind: Optional[str] = None  # "high" | "low" of the last structural swing
         self.last_swing_price: Optional[float] = None  # price of that swing (extreme of the current leg)
         # market structure (see Engine.structure): last confirmed swing high / low, their labels
@@ -252,8 +261,9 @@ class Engine:
     MAX_BARS = 3000
 
     def __init__(self, cfg: dict, emit: Callable[[str, dict], None], store=None,
-                 mode: str = "live"):
+                 mode: str = "live", market=None):
         self.cfg = cfg
+        self.market = market        # daily ATR + spreads (app/market.py); None = those rules are not checked
         self.emit = emit
         self.store = store
         self.mode = mode
@@ -393,6 +403,7 @@ class Engine:
             st.pdh, st.pdl = st.rth_hi, st.rth_lo
         st.rth_hi = st.rth_lo = st.pm_hi = st.pm_lo = None
         st.day = day
+        st.sl_hits = 0
         st.day_open = None
         if self.s.get("swing_reset_daily", False):
             st.swing_bars = []
@@ -549,12 +560,14 @@ class Engine:
             return "NEUTRAL"
         return {("HH", "HL"): "BULLISH", ("LH", "LL"): "BEARISH"}.get((st.hi_tag, st.lo_tag), "NEUTRAL")
 
-    def structure_info(self, st: SymbolState) -> dict:
-        state, on = self.structure(st), self.s.get("trend_filter_enabled", True)
+    def structure_info(self, st: SymbolState) -> Optional[dict]:
+        """The structure panel; None while the rule is off (it then plays no part in anything)."""
+        if not self.s.get("trend_filter_enabled", True):
+            return None
+        state = self.structure(st)
         return {"state": state, "high": st.swing_hi, "low": st.swing_lo, "high_tag": st.hi_tag,
                 "low_tag": st.lo_tag, "broken": st.broken,
-                "permission": "BOTH" if not on else
-                {"BULLISH": "LONG ONLY", "BEARISH": "SHORT ONLY"}.get(state, "NO ENTRIES")}
+                "permission": {"BULLISH": "LONG ONLY", "BEARISH": "SHORT ONLY"}.get(state, "NO ENTRIES")}
 
     def _structure_block(self, st: SymbolState, kind: str, tag: str) -> str:
         """Structure decides the direction, the wick box decides the entry: a long only at a higher
@@ -735,6 +748,32 @@ class Engine:
             if st.position is not None and ny_minutes(ts) >= _hm(s["flatten_time"]):
                 self._exit(st, ts, cc, "EOD", replay)
 
+    def _symbol_block(self, st: SymbolState, ts: int) -> str:
+        """Why this stock may not be traded at `ts`: too many stops today, daily ATR too small,
+        bid-ask spread too wide. "" = allowed. A value that is not known does not pass."""
+        s, mk = self.s, self.market
+        if self._sl_out(st):
+            return f"{st.sl_hits} stop-losses today - not traded again until tomorrow"
+        if mk is None:
+            return ""
+        if s.get("atr_filter_enabled", False):
+            atr, need = mk.atr(st.symbol, ny_date(ts)), float(s.get("min_atr_usd") or 0)
+            if atr is None:
+                return "its daily ATR is not known"
+            if atr <= need:
+                return f"daily ATR ${atr:.2f} is not above ${need:.2f}"
+        if s.get("spread_filter_enabled", False):
+            sp, limit = mk.spread(st.symbol, ts), float(s.get("max_spread_usd") or 0)
+            if sp is None:
+                return "its bid / ask is not known" if mk.strict else ""
+            if sp > limit + 1e-9:
+                return f"bid-ask spread ${sp:.2f} is over ${limit:.2f}"
+        return ""
+
+    def _sl_out(self, st: SymbolState) -> bool:
+        return bool(self.s.get("sl_block_enabled", False)) and \
+            st.sl_hits >= max(1, int(self.s.get("sl_block_count") or 2))
+
     def _enter(self, st: SymbolState, b: Box, ts: int, o, h, l, c, replay: bool):
         s = self.s
         lock = self.day_lock.get(ny_date(ts))
@@ -743,6 +782,12 @@ class Engine:
             self._log(st.symbol, ts, "SKIP",
                       f"{b.kind.upper()} swing skipped - trading locked for the day ({self.LOCK_TEXT.get(lock, lock)})",
                       replay)
+            self._ev("box", b.as_dict(), replay)
+            return
+        why = self._symbol_block(st, ts)
+        if why:
+            b.status, b.end_t = "skipped", ts
+            self._log(st.symbol, ts, "SKIP", f"{b.kind.upper()} swing skipped - {why}", replay)
             self._ev("box", b.as_dict(), replay)
             return
         candle = s.get("entry_mode") == "candle_next"
@@ -968,6 +1013,7 @@ class Engine:
         p = st.position
         if p is None:
             return
+        out_msg = ""
         sign = 1 if p.side == "LONG" else -1
         rest = p.qty_open if p.qty_open else (0 if p.stage else p.qty)   # old trades: qty_open 0
         last_fill = round((price - p.entry) * sign * rest, 2)
@@ -986,6 +1032,10 @@ class Engine:
         p.r_multiple = round(total / (p.risk_per_share * p.qty), 3) if p.risk_per_share and p.qty else 0.0
         st.position = None
         st.last_exit_t = ts
+        if reason == "SL" and ny_date(ts) == st.day:
+            st.sl_hits += 1
+            if st.sl_hits == max(1, int(self.s.get("sl_block_count") or 2)) and self._sl_out(st):
+                out_msg = f"{st.sl_hits} stop-losses today: {st.symbol} is not traded again until tomorrow"
         for b in st.boxes:                      # rectangle extends until the trade is over
             if b.id == p.box_id:
                 b.end_t = ts
@@ -999,6 +1049,8 @@ class Engine:
                   + (f" (avg exit {p.exit:.2f} after {p.stage} target{'s' if p.stage > 1 else ''})" if p.stage else "")
                   + f" | P&L ${p.pnl:+.2f} ({p.r_multiple:+.2f}R)",
                   replay, side=p.side, reason=reason, pnl=p.pnl)
+        if out_msg:
+            self._log(st.symbol, ts, "LOCK", out_msg, replay, reason="SLOUT")
 
     # ------------------------------------------------------- daily limits
     LOCK_TEXT = {"DAYLOSS": "daily loss limit hit", "DAYPROFIT": "daily profit target hit",
@@ -1213,6 +1265,7 @@ class Engine:
             }
 
     def snapshot(self) -> list[dict]:
+        mk = self.market
         with self.lock:
             out = []
             for sym, st in self.symbols.items():
@@ -1220,11 +1273,14 @@ class Engine:
                 chg = ((st.last - ref) / ref * 100) if (st.last and ref) else 0.0
                 out.append({
                     "symbol": sym, "last": st.last, "t": st.last_t, "chg": round(chg, 2),
-                    "active_boxes": sum(1 for b in st.boxes if b.status in ("active", "waiting")),
+                    "active_boxes": sum(1 for b in st.boxes[-30:] if b.status in ("active", "waiting")),
                     "position": st.position.as_dict() if st.position else None,
                     "trades_today": sum(1 for t in st.trades if t.trade_date == st.day),
                     "levels": self.levels(st),
                     "structure": self.structure_info(st),
+                    "sl_out": self._sl_out(st),
+                    "atr": mk.atr(sym, st.day) if mk and st.day else None,
+                    "blocked": self._symbol_block(st, self.last_ts) if st.last_t else "",
                 })
             return out
 

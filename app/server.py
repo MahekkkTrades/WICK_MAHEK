@@ -31,6 +31,7 @@ from . import reports, sectors
 from .auth import Auth
 from .spx_iv import SpxIV
 from .feeds import DatabentoFeed, OmnitrixLiveFeed, SimFeed, YahooLiveFeed, run_backtest
+from .market import Market
 from .omnitrix import PUSHED, OmnitrixClient, push_sig, relay_path
 from .store import Store
 from .strategy import DEFAULT_SCALE_PLAN, Engine, NY, settle_trade, _hm, ny_date
@@ -113,6 +114,14 @@ def _defaults(cfg: dict) -> dict:
     s.setdefault("min_swing_atr", 1.5)
     # market structure: HH + HL = long only, LH + LL = short only, mixed = no entries
     s.setdefault("trend_filter_enabled", True)
+    # which stocks may be traded: daily ATR(14) above $5, bid-ask spread at most $1,
+    # and not again on the day a stock has hit its stop-loss twice
+    s.setdefault("atr_filter_enabled", True)
+    s.setdefault("min_atr_usd", 5)
+    s.setdefault("spread_filter_enabled", True)
+    s.setdefault("max_spread_usd", 1)
+    s.setdefault("sl_block_enabled", True)
+    s.setdefault("sl_block_count", 2)
     cfg["universe"] = sorted(dict.fromkeys(x.strip().upper() for x in cfg.get("universe", []) if x.strip()))
     return cfg
 
@@ -192,6 +201,10 @@ class Fanout:
     @property
     def cfg(self) -> dict:
         return self.hub.team.cfg
+
+    @property
+    def market(self) -> Market:
+        return self.hub.market
 
     @property
     def store(self):
@@ -304,6 +317,7 @@ class Hub:
             if u["active"]:
                 self.workspace(f"u:{u['name']}")
         self.store.own = self.own_ids
+        self.market = Market(self.store)         # daily ATR and bid-ask spreads for the entry rules
         sectors.init_sectors(self.store)
         self.key, self.key_var = find_key()
         log.info("Databento key: %s", "none found" if not self.key else "found" if self.key_var == "DATABENTO_API_KEY"
@@ -362,7 +376,8 @@ class Hub:
         return sorted(syms)
 
     def new_engine(self, ws: Workspace) -> Engine:
-        eng = Engine(ws.cfg, self.emitter(ws), store=self.store, mode=ws.mode(self.trade_mode))
+        eng = Engine(ws.cfg, self.emitter(ws), store=self.store, mode=ws.mode(self.trade_mode),
+                     market=self.market if self.trade_mode == "live" else None)   # the simulator invents its prices
         if self.trade_mode == "live":      # kill switch / stop / manual closes of today, repeated on replay
             eng.load_controls(self.controls_today(eng.mode))
         return eng
@@ -500,6 +515,8 @@ class Hub:
                 if old.thread and old.thread is not threading.current_thread():
                     old.thread.join(timeout=15)  # never two live sessions at the same time
             self.trade_mode = "live" if self.feed_mode in ("live", "yahoo", "omnitrix") else "sim"
+            if self.trade_mode == "live":        # the entry rules need the ATRs before today is replayed
+                self.market.load_atr(self.union(), self.key, self.dataset)
             self.fan = Fanout(self)
             for ws in list(self.workspaces.values()):
                 ws.engine = self.new_engine(ws)
@@ -542,6 +559,8 @@ class Hub:
         def job():
             self.emit_ws(ws, "status", {**self.feed_status, "msg": "Rebuilding your book with the new settings..."})
             try:
+                if self.trade_mode == "live":
+                    self.market.load_atr(self.union(), self.key, self.dataset)
                 old = ws.engine
                 eng = self.new_engine(ws)
                 self.fan.rebuild(ws, eng)
@@ -848,6 +867,7 @@ async def lifespan(app: FastAPI):
     hub.queue = asyncio.Queue()
     tasks = [asyncio.create_task(pump()), asyncio.create_task(ticker())]
     hub.start_feed()
+    hub.market.start(hub.union, lambda: (hub.key, hub.dataset))
     hub.iv.start()          # SPX implied volatility: daily closes + every 15 min in the session
     yield
     for t in tasks:
@@ -968,6 +988,7 @@ async def pm_push(request: Request):
         payload = json.loads(body)
     except ValueError:
         return JSONResponse({"ok": False, "msg": "bad json"}, status_code=400)
+    hub.market.accept(str(payload.get("day", "")), payload.get("sp") or {})
     return {"ok": True, "bars": PUSHED.accept(payload)}
 
 

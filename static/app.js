@@ -244,7 +244,10 @@ function setEma() {
 }
 /* market structure panel: BULLISH / BEARISH / NEUTRAL, last swings and which side may trade */
 let structKey = '';
+const structOn = () => S.cfg?.strategy?.trend_filter_enabled !== false;
 function setStructure(allSw) {
+  const on = structOn(); $('#stInfo').classList.toggle('hidden', !on);
+  if (!on) { structKey = ''; return; }   // rule off: HH / HL / LH / LL play no part, so no panel
   const live = !R.on && !S.viewDay && S.watch[S.sel] && S.watch[S.sel].structure;
   let x = live;
   if (!x) {                            // replay or an earlier day: from the swings on the chart
@@ -267,13 +270,13 @@ function setStructure(allSw) {
 }
 function setMarkers() {
   const m = [];
-  const allSw = [...S.hSwings, ...S.swings];
+  const allSw = [...S.hSwings, ...S.swings], tags = structOn(), tagOf = (s) => tags ? s.tag : '';
   const lvlTag = (s) => s.level ? ' ' + s.level.split(', ').map(x => x.split(' ')[0]).join('+') : '';
   for (const s of allSw) {
     if (!s.boxed && (!$('#optInvalid').checked || !s.confirmed)) continue;
     m.push(s.kind === 'high'
-      ? { time: s.t, position: 'aboveBar', color: s.boxed ? css('--down') : hexA(css('--muted'), .55), shape: 'arrowDown', text: s.boxed ? (s.tag || 'SwH') + lvlTag(s) : (s.tag || ''), size: s.boxed ? 1 : 0.5 }
-      : { time: s.t, position: 'belowBar', color: s.boxed ? css('--up') : hexA(css('--muted'), .55), shape: 'arrowUp', text: s.boxed ? (s.tag || 'SwL') + lvlTag(s) : (s.tag || ''), size: s.boxed ? 1 : 0.5 });
+      ? { time: s.t, position: 'aboveBar', color: s.boxed ? css('--down') : hexA(css('--muted'), .55), shape: 'arrowDown', text: s.boxed ? (tagOf(s) || 'SwH') + lvlTag(s) : (tagOf(s) || ''), size: s.boxed ? 1 : 0.5 }
+      : { time: s.t, position: 'belowBar', color: s.boxed ? css('--up') : hexA(css('--muted'), .55), shape: 'arrowUp', text: s.boxed ? (tagOf(s) || 'SwL') + lvlTag(s) : (tagOf(s) || ''), size: s.boxed ? 1 : 0.5 });
   }
   const snap = (t) => t - (t % tf());
   for (const t of S.trades) {
@@ -755,7 +758,8 @@ const secFolded = new Set(JSON.parse(localStorage.getItem('edge.secFolded') || '
 function watchRow(sym) {
   const w = S.watch[sym] || {};
   const pos = w.position ? `<span class="badge ${w.position.side}">${w.position.side}</span>` : '';
-  return `<div class="w-row ${sym === S.sel ? 'sel' : ''}" data-sym="${sym}">
+  const tip = [w.blocked && `Not traded now: ${w.blocked}`, w.atr != null && `Daily ATR $${fmt(w.atr)}`].filter(Boolean).join('\n');
+  return `<div class="w-row ${sym === S.sel ? 'sel' : ''}${w.sl_out ? ' sl-out' : ''}" data-sym="${sym}" title="${esc(tip)}">
       <span class="sym">${sym}${pos}</span><span>${fmt(w.last)}</span>
       <span class="${(w.chg || 0) >= 0 ? 'pos' : 'neg'}">${w.last ? ((w.chg >= 0 ? '+' : '') + fmt(w.chg) + '%') : ''}</span>
       <span>${w.active_boxes || 0}</span><span class="rm" data-rm="${sym}" title="Remove">×</span></div>`;
@@ -1082,7 +1086,8 @@ const FIELDS = ['timeframe_min', 'swing_left', 'swing_right', 'entry_mode', 'can
   'require_level_touch', 'premarket_start', 'scale_out_enabled', 'scale_hold_rest', 'runner_trail_enabled', 'runner_trail_step_r',
   'daily_loss_enabled', 'daily_loss_usd', 'daily_profit_enabled', 'daily_profit_usd',
   'profit_tier_enabled', 'profit_tier_usd', 'profit_tier_pct', 'half_size_enabled', 'half_size_after', 'half_size_pct',
-  'range_filter_enabled', 'min_swing_atr', 'trend_filter_enabled'];
+  'range_filter_enabled', 'min_swing_atr', 'trend_filter_enabled',
+  'atr_filter_enabled', 'min_atr_usd', 'spread_filter_enabled', 'max_spread_usd', 'sl_block_enabled', 'sl_block_count'];
 function tierTable(id, key, valKey, label) {
   const tiers = S.cfg.strategy[key];
   $(id).innerHTML = `<tr><th>From $</th><th>To $</th><th>${label}</th><th></th></tr>` + tiers.map((t, i) =>
@@ -1272,7 +1277,7 @@ $('#saveCfg').onclick = async () => {
   catch (err) { $('#saveMsg').textContent = '✗ Not saved: ' + (err.message || err); $('#saveMsg').className = 'sm-t neg'; return; }
   // check the server really stored every value (an older running server may not know new settings)
   const miss = Object.keys(s).filter(k => JSON.stringify(saved.strategy[k]) !== JSON.stringify(s[k]));
-  S.cfg = saved; setDirty(false); renderSettings();
+  S.cfg = saved; setDirty(false); renderSettings(); setMarkers();
   const m = $('#saveMsg');
   if (miss.length) { m.className = 'sm-t warn-t'; m.textContent = `⚠ The running server did not keep: ${miss.join(', ')}. Restart the screener (run_windows.bat) so it runs the current version, then save again.`; }
   else { m.className = 'muted sm-t'; m.textContent = `Saved ✓ ${new Date().toLocaleTimeString()}: engine restarting & re-processing today’s data. These settings stay until you save new ones.`; }

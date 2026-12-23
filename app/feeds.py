@@ -258,11 +258,11 @@ class DatabentoFeed(BaseFeed):
                 rows = [list(d[t]) for t in sorted(d) if full or t > sent.get(sym, 0)]
                 if rows:
                     m1[sym] = rows
-            if not m1 and not full:
+            mk = getattr(self.engine, "market", None)       # bid-ask spreads: the last two minutes, or all
+            sp = mk.since(0 if full else int(time.time()) // 60 - 1) if mk else {}
+            if not m1 and not sp and not (full and self.pm5):
                 continue
-            if not m1 and not self.pm5:
-                continue
-            payload = {"day": datetime.now(NY).strftime("%Y-%m-%d"), "m1": m1,
+            payload = {"day": datetime.now(NY).strftime("%Y-%m-%d"), "m1": m1, "sp": sp,
                        "m5": {s: [list(b) for _, b in sorted(d.items())] for s, d in self.pm5.items()} if full else {}}
             body = _json.dumps(payload, separators=(",", ":")).encode()
             req = urllib.request.Request(url, data=body, method="POST", headers={
@@ -302,6 +302,26 @@ class DatabentoFeed(BaseFeed):
                 return self.omx_live           # live premarket: OMNITRIX owns it while it answers
             self.omx_hold.append((sym, args, replay))   # 09:30+: wait for OMNITRIX's last minute
             return True
+
+    def _load_quotes(self, hist):
+        """Today's bid / ask per minute so far, before today's candles are replayed: in a replay the
+        live stream may send a minute's quote after its candles, too late for the spread rule."""
+        market = getattr(self.engine, "market", None)
+        day0 = datetime.now(NY).replace(hour=4, minute=0, second=0, microsecond=0)
+        if market is None or day0.weekday() >= 5:
+            return
+        try:
+            end = datetime.fromisoformat(str(hist.metadata.get_dataset_range(dataset=self.dataset)["end"])
+                                         .replace("Z", "+00:00"))
+            if end <= day0:
+                return
+            df = hist.timeseries.get_range(dataset=self.dataset, schema="bbo-1m", symbols=self.symbols,
+                                           start=day0.isoformat(), end=end.isoformat()).to_df()
+            for ts, sym, bid, ask in zip(df.index, df["symbol"], df["bid_px_00"], df["ask_px_00"]):
+                market.add_quote(str(sym), int(ts.timestamp()) - 1, float(bid), float(ask), False)
+            log.info("bid / ask of today loaded: %d minutes", len(df))
+        except Exception as e:
+            log.warning("no earlier bid / ask from Databento: %s", e)
 
     # -- history (previous sessions) only for chart context + swing marks
     def _load_history(self, use_omx: bool = False):
@@ -375,6 +395,7 @@ class DatabentoFeed(BaseFeed):
         self._load_history(use_omx)
         if self.stop_evt.is_set():
             return
+        self._load_quotes(db.Historical(self.key))
         self.push_waiting = isinstance(self.omx, PushedOmx) and not self.omx.has_data()
         start = self._today_premarket(db.Historical(self.key)) if use_omx else None
         if self.stop_evt.is_set():
@@ -401,6 +422,10 @@ class DatabentoFeed(BaseFeed):
         self.client.subscribe(dataset=self.dataset, schema=self.schema, stype_in="raw_symbol",
                               symbols=self.symbols,
                               start=start.isoformat() if start is not None else None)
+        if getattr(self.engine, "market", None):       # bid / ask for the spread rule, same connection
+            self.client.subscribe(dataset=self.dataset, schema="bbo-1m", stype_in="raw_symbol",
+                                  symbols=self.symbols,
+                                  start=start.isoformat() if start is not None else None)
         self.connect_wall = time.time()
         self.replaying = start is not None
         self.client.start()
@@ -518,6 +543,11 @@ class DatabentoFeed(BaseFeed):
             if self.last_fed and self._omx_filter(sym, ts, args, replay):
                 return
             self.engine.on_subbar(sym, *args, replay=replay)
+        elif isinstance(rec, db.BBOMsg):
+            sym, q = client.symbology_map.get(rec.instrument_id), rec.levels[0]
+            if sym is not None:                # stamped at the end of its minute
+                self.engine.market.add_quote(str(sym), rec.ts_recv // 1_000_000_000 - 1,
+                                             _price(q.bid_px), _price(q.ask_px), False)
         elif isinstance(rec, db.ErrorMsg):
             self.set_status("error", f"Databento: {rec.err}")
         elif isinstance(rec, db.SystemMsg):
@@ -835,12 +865,26 @@ class SimFeed(BaseFeed):
 
 
 # ----------------------------------------------------------------- backtest
+def backtest_market(store, symbols: list[str], start: str, end: str, key: str = "", dataset: str = ""):
+    """ATR of every day; spreads only for days this screener recorded them (others are not judged)."""
+    from .market import Market
+    mk = Market(store, strict=False)
+    mk.load_atr(symbols, key, dataset)
+    d, last, days = datetime.fromisoformat(start), datetime.fromisoformat(end), []
+    while d <= last:
+        days.append(d.strftime("%Y-%m-%d"))
+        d += timedelta(days=1)
+    mk.use_days(days)
+    return mk
+
+
 def run_backtest(cfg: dict, store, symbols: list[str], start: str, end: str,
                  key: str | None, dataset: str, progress: Callable[[dict], None], mode: str = "backtest") -> dict:
     """Replay a historical range (ohlcv-1m) through a fresh engine; trades saved as mode='backtest'
     (or the user's own backtest book)."""
     store.clear(mode)
-    eng = Engine(cfg, lambda *_: None, store=store, mode=mode)
+    market = backtest_market(store, symbols, start, end, key, dataset) if key else None
+    eng = Engine(cfg, lambda *_: None, store=store, mode=mode, market=market)
     if key:
         import databento as db
         progress({"state": "running", "msg": f"Downloading {start} -> {end} ohlcv-1m for {', '.join(symbols)}"})

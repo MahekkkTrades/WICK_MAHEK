@@ -376,6 +376,91 @@ def test_book_counts_one_run_per_day():
     s.db.close()
 
 
+class FakeMarket:
+    strict = True
+
+    def __init__(self, atr=9.0, spread=0.1):
+        self.a, self.s = atr, spread
+
+    def atr(self, sym, day):
+        return self.a
+
+    def spread(self, sym, ts):
+        return self.s
+
+
+def test_atr_and_spread_rules():
+    def run(atr, spread, **s):
+        e, ev = mk()
+        e.cfg["strategy"].update({"atr_filter_enabled": True, "min_atr_usd": 5, "spread_filter_enabled": True,
+                                  "max_spread_usd": 1, **s})
+        e.market = FakeMarket(atr, spread)
+        base_high(e)
+        bar(e, "X", 3, 201.4, 201.7, 200.0, 200.2)
+        return len(kinds(ev, "trade_open")), " ".join(p["msg"] for p in kinds(ev, "signal") if p["kind"] == "SKIP")
+    assert run(5.01, 1.0)[0] == 1                 # above 5, spread exactly $1: allowed
+    assert run(5.0, 0.1)[0] == 0 and "ATR" in run(5.0, 0.1)[1]
+    assert run(9, 1.01)[0] == 0 and "spread" in run(9, 1.01)[1]
+    assert run(None, 0.1)[0] == 0 and run(9, None)[0] == 0          # not known: no trade
+    assert run(1, 9, atr_filter_enabled=False, spread_filter_enabled=False)[0] == 1
+
+
+def test_two_stop_losses_end_the_day_for_that_stock():
+    from app.strategy import Box
+    def run(on):
+        e, ev = mk()
+        e.cfg["strategy"].update({"sl_block_enabled": on, "sl_block_count": 2})
+        def trade(sym, t, stop):
+            e.on_subbar(sym, t, 200, 200, 200, 200)
+            st = e.state(sym)
+            e._enter(st, Box(f"{sym}{t}", sym, "low", t, t, 200, 199, 1), t, 200, 200, 200, 200, False)
+            if st.position:
+                e.on_subbar(sym, t + 60, 200, 200, 150, 150) if stop else e._exit(st, t + 60, 200, "TRAIL", False)
+        trade("X", T0, True); trade("X", T0 + 300, False)
+        assert not e.snapshot()[0]["sl_out"]                         # one stop and a breakeven exit
+        trade("X", T0 + 600, True)
+        assert e.snapshot()[0]["sl_out"] is on
+        trade("X", T0 + 900, True); trade("Y", T0 + 900, True)       # only X is out
+        a = [t["symbol"] for t in kinds(ev, "trade_open")]
+        trade("X", T0 + 86400, True)                                 # next day: trades again
+        return a.count("X"), a.count("Y"), len(kinds(ev, "trade_open")) - len(a)
+    assert run(True) == (3, 1, 1) and run(False) == (4, 1, 1)
+
+
+def test_structure_off_plays_no_part():
+    """Rule off: the same trades whatever the structure is, and nothing about it is shown."""
+    def run(on, structure):
+        e, ev = mk()
+        e.cfg["strategy"]["trend_filter_enabled"] = on
+        e.seed_structure("X", *structure)
+        base_high(e)
+        bar(e, "X", 3, 201.4, 201.7, 200.0, 200.2)
+        return [(t["side"], t["entry_t"], t["entry"]) for t in kinds(ev, "trade_open")], e.snapshot()[0]["structure"]
+    seeds = [(190, 180, "HH", "HL", None), (300, 280, "LH", "LL", None), (190, 180, "HH", "LL", "up"), (None, None, "", "", None)]
+    off = [run(False, x) for x in seeds]
+    assert all(t == off[0][0] and len(t) == 1 and panel is None for t, panel in off)
+    on = [run(True, x) for x in seeds]
+    assert on[0][0] == [] and len(on[1][0]) == 1 and on[0][1]["permission"]
+
+
+def test_market_atr_and_spread_lookup():
+    from app.market import Market, atr_series
+    days = [(f"2026-01-{i:02d}", 10 + i + 3, 10 + i - 3, 10 + i) for i in range(1, 21)]
+    s = atr_series(days)
+    assert s[0][0] == "2026-01-15" and all(a == 6 for _, a in s) and atr_series(days[:14]) == []
+    m = Market()
+    m.atrs = {"X": [["2026-01-15", 4.0], ["2026-01-16", 6.0]]}
+    assert m.atr("X", "2026-01-16") == 4.0 and m.atr("X", "2026-01-17") == 6.0 and m.atr("X", "2026-01-15") is None
+    m.add_quote("X", T0 + 59, 100, 103, False)
+    assert m.spread("X", T0 + 30) is None and m.spread("X", T0 + 60) == 3     # only quotes before the entry minute
+    m.add_quote("X", T0 + 50, 100, 100.2, True)
+    assert m.spread("X", T0 + 60) == 0.2                                       # the real quote wins
+    m.add_quote("X", T0 + 119, 0, 101, True); m.add_quote("X", T0 + 119, float("nan"), 101, False)
+    assert m.spread("X", T0 + 120) == 0.2 and m.spread("X", T0 + 3600) is None
+    r = Market(); r.accept(m.day, m.since(0))
+    assert r.spread("X", T0 + 60) == 0.2
+
+
 if __name__ == "__main__":
     for n, f in list(globals().items()):
         if n.startswith("test_"):
